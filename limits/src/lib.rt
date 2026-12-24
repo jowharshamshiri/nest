@@ -1,0 +1,326 @@
+// Copyright 2026 The nest contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A crate that proves of itself that it does nothing but allocate (`specs/Allows.antt`), and calls all of nest. Its proof
+//! fails if nest does not say the same of its own functions.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use nest::api::{self, NodeOrString};
+use nest::events::{Dispatch, Event, Target};
+use nest::name::{self, Context, DomString, Namespace};
+use nest::node::{Attribute, Dom, Exception, Mode, NodeId, ScriptState};
+use nest::observe::Init;
+use nest::pi;
+use nest::query::{self, Matcher};
+use nest::tokens;
+use nest::traversal::{self, FilterResult, Motion, Step, Walk, Walker};
+
+/// Matches the elements with a local name.
+#[derive(Drop)]
+pub struct Named {
+    local: DomString,
+}
+
+impl Matcher for Named {
+    fn matches(&self, dom: &Dom, element: NodeId, scope: Option<NodeId>) -> Result<bool, Exception> {
+        Ok(scope.is_some() && dom.element(element)?.local == self.local)
+    }
+}
+
+/// A document with a node of each kind.
+pub fn make(limit: usize) -> Result<(Dom, NodeId, NodeId), Exception> {
+    let mut dom = if limit == 0 { Dom::new() } else { Dom::with_limit(limit) };
+    let xml = dom.create_document(false, b"application/xml")?;
+    dom.set_content_type(xml, b"text/xml")?;
+    dom.set_inert(xml, false)?;
+    let page = dom.create_html_document(Some(&name::ascii(b"title")))?;
+    dom.set_mode(page, if dom.mode(xml)? == Mode::Quirks { Mode::NoQuirks } else { Mode::Quirks })?;
+    let div = dom.create_element(page, Namespace::Html, None, name::ascii(b"div"))?;
+    let span = dom.create_element_checked(page, &name::ascii(b"span"))?;
+    let circle = dom.create_element_ns(page, Some(&name::ascii(name::SVG_NS)), &name::ascii(b"circle"))?;
+    let text = dom.create_text(page, name::ascii(b"text"))?;
+    let comment = dom.create_comment(page, name::ascii(b"comment"))?;
+    let cdata = dom.create_cdata(xml, name::ascii(b"data"))?;
+    let raw = dom.create_processing_instruction(page, name::ascii(b"x"), name::ascii(b"a='1'"))?;
+    let checked = dom.create_processing_instruction_checked(page, &name::ascii(b"x"), &name::ascii(b"b='2'"))?;
+    let fragment = dom.create_fragment(page)?;
+    dom.create_attr(page, Namespace::None, None, name::ascii(b"a"), name::ascii(b"1"))?;
+    dom.create_attribute(page, &name::ascii(b"a"))?;
+    dom.create_attribute_ns(page, None, &name::ascii(b"a"))?;
+    let doctype = dom.create_document_type(page, &name::ascii(b"html"), &[], &[])?;
+    dom.create_doctype(page, name::ascii(b"x"), Vec::new(), Vec::new())?;
+    dom.create_xml_document(None, &name::ascii(b"root"), Some(doctype))?;
+    dom.template_contents_owner(page)?;
+    dom.append_child(text, div)?;
+    dom.pre_insert(span, div, Some(text))?;
+    dom.insert(comment, fragment, None, false)?;
+    dom.insert(circle, fragment, Some(comment), true)?;
+    dom.append(div, Vec::from([NodeOrString::Node(fragment), NodeOrString::Node(raw), NodeOrString::String(name::ascii(b"y"))]))?;
+    dom.prepend(div, Vec::from([NodeOrString::Node(checked)]))?;
+    dom.adopt(cdata, page)?;
+    Ok((dom, page, div))
+}
+
+/// Changes the children of `div`.
+pub fn change(dom: &mut Dom, page: NodeId, div: NodeId) -> Result<usize, Exception> {
+    let first = dom.create_comment(page, Vec::new())?;
+    dom.ensure_pre_insert_validity(first, div, None, &[])?;
+    dom.replace_children(div, Vec::from([NodeOrString::Node(first)]))?;
+    dom.before(first, Vec::from([NodeOrString::String(name::ascii(b"1"))]))?;
+    dom.after(first, Vec::from([NodeOrString::String(name::ascii(b"2"))]))?;
+    dom.insert_adjacent_text(div, &name::ascii(b"beforeend"), name::ascii(b"3"))?;
+    dom.move_before(div, first, None)?;
+    let second = dom.create_comment(page, Vec::new())?;
+    dom.replace(first, second, div)?;
+    dom.replace_with(second, Vec::from([NodeOrString::Node(first)]))?;
+    dom.insert_adjacent(div, &name::ascii(b"afterbegin"), second)?;
+    dom.pre_remove(second, div)?;
+    dom.remove_self(second)?;
+    dom.remove(first, false)?;
+    dom.replace_all(Some(first), div)?;
+    dom.children_parsed(div)?;
+    dom.adopt_node(second, page)?;
+    let copy = dom.clone_node(div, None, true)?;
+    let import = dom.import_node(page, div, true)?;
+    dom.release_whole(import)?;
+    dom.release_tree(copy)?;
+    Ok(dom.take_effects().len().max(dom.live()).min(dom.capacity()))
+}
+
+/// The attributes of an element, and what HTML keeps with it.
+pub fn attributes(dom: &mut Dom, element: NodeId, text: &[u16]) -> Result<bool, Exception> {
+    let id = name::ascii(b"id");
+    dom.append_attribute(element, Attribute::new(Namespace::None, None, name::ascii(b"lang"), text.to_vec()))?;
+    dom.set_attribute(element, &id, text.to_vec())?;
+    dom.set_attribute_value(element, &id, text.to_vec())?;
+    dom.set_attribute_ns(element, None, &id, text.to_vec())?;
+    dom.set_attribute_note(element, b"id", Some(text.to_vec()))?;
+    let noted = dom.attribute_note(element, b"id")?.is_some();
+    let attr = dom.attr_node(element, 0)?;
+    let by_name = dom.get_attribute_node(element, &id)?;
+    let by_namespace = dom.get_attribute_node_ns(element, None, &id)?;
+    dom.set_attr_value(attr, text.to_vec())?;
+    dom.remove_attribute_node(element, attr)?;
+    dom.set_attribute_node(element, attr)?;
+    let fields = dom.attr_fields(attr)?;
+    let of = dom.attr_element(attr)?;
+    let there = dom.has_attribute(element, &id)? && dom.get_attribute(element, &id)? == dom.get_attribute_ns(element, None, &id)?;
+    let same = dom.attribute_index_by_name(element, &id)? == dom.attribute_index_by_ns(element, &Namespace::None, &id)?;
+    dom.toggle_attribute(element, &id, Some(false))?;
+    dom.remove_attribute(element, &id)?;
+    dom.remove_attribute_ns(element, None, &id)?;
+    dom.set_nonce(element, text.to_vec())?;
+    dom.hide_nonce(element)?;
+    dom.set_duplicate_attribute(element)?;
+    dom.set_script_state(element, ScriptState::new())?;
+    dom.set_form_owner(element, None)?;
+    Ok(noted && there && same && by_name == by_namespace && of == Some(element) && fields.node().is_none() && fields.note().is_none()
+        && fields.qualified_name() == dom.attribute_names(element)?.pop().unwrap_or(Vec::new())
+        && dom.attribute_value(element, b"id")? == dom.nonce(element)? && dom.is_html_element_in_html_document(element)?)
+}
+
+/// Token lists, dataset and the attributes of a processing instruction.
+pub fn sets(dom: &mut Dom, element: NodeId, instruction: NodeId, token: &[u16]) -> Result<usize, Exception> {
+    dom.token_add(element, b"class", &[token.to_vec()])?;
+    dom.token_toggle(element, b"class", token, None)?;
+    dom.token_replace(element, b"class", token, token)?;
+    dom.token_remove(element, b"class", &[token.to_vec()])?;
+    if dom.token_contains(element, b"class", token)? {
+        return Ok(tokens::serialize(&dom.token_set(element, b"class")?).len());
+    }
+    dom.dataset_set(element, token, Vec::new())?;
+    dom.dataset_delete(element, token)?;
+    dom.pi_set_attribute(instruction, token, Vec::new())?;
+    dom.pi_toggle_attribute(instruction, token, None)?;
+    dom.pi_remove_attribute(instruction, token)?;
+    if dom.pi_has_attributes(instruction)? && dom.pi_get_attribute(instruction, token)?.is_none() {
+        return Ok(dom.pi_attribute_names(instruction)?.len());
+    }
+    let parsed = pi::parse_pseudo_attributes(token).map_or(0, |found| found.len());
+    let shown = tokens::dataset_name(&tokens::dataset_attribute(token)?).map_or(0, |found| found.len());
+    Ok(parsed.max(shown).max(dom.dataset(element)?.len()))
+}
+
+/// The data of a text, and what follows from it.
+pub fn text(dom: &mut Dom, parent: NodeId, node: NodeId, data: &[u16]) -> Result<DomString, Exception> {
+    dom.set_data(node, data)?;
+    dom.replace_data(node, 0, 1, data)?;
+    let rest = dom.split_text(node, dom.length(node)? / 2)?;
+    let mut out = dom.substring_data(rest, 0, 10)?;
+    dom.normalize(parent)?;
+    out.extend_from_slice(&dom.descendant_text_content(parent)?);
+    out.extend_from_slice(&dom.child_text_content(parent)?);
+    out.extend_from_slice(&dom.text_content(parent)?.unwrap_or(Vec::new()));
+    dom.set_text_content(parent, data)?;
+    dom.string_replace_all(data, parent)?;
+    Ok(out)
+}
+
+/// Every way from one node to another.
+pub fn ways(dom: &Dom, root: NodeId, node: NodeId) -> Result<Vec<Option<NodeId>>, Exception> {
+    let mut out = Vec::from([
+        dom.parent(node)?, dom.first_child(node)?, dom.last_child(node)?, dom.previous_sibling(node)?, dom.next_sibling(node)?,
+        dom.following(node, root)?, dom.following_skipping_children(node, root)?, dom.preceding(node, root)?,
+        dom.first_element_child(node)?, dom.last_element_child(node)?, dom.previous_element_sibling(node)?,
+        dom.next_element_sibling(node)?, dom.parent_element(node)?, dom.document_element(root)?, dom.doctype(root)?,
+        Some(dom.root(node)?), Some(dom.holder(node)?), Some(dom.node_document(node)?),
+    ]);
+    if dom.is_connected(node)? && dom.is_inclusive_ancestor(root, node)? && dom.is_host_including_inclusive_ancestor(root, node)? {
+        for &child in dom.children(node)? {
+            out.push(Some(child));
+        }
+    }
+    if dom.depth(node)? > dom.height(root)? || dom.index(node)? > dom.subtree(root)?.len() {
+        return Err(Exception::Corrupt);
+    }
+    Ok(out)
+}
+
+/// Every list and comparison.
+pub fn found(dom: &Dom, root: NodeId, node: NodeId, text: &[u16]) -> Result<Vec<NodeId>, Exception> {
+    let named = Named { local: text.to_vec() };
+    let mut out = dom.descendant_elements(root)?;
+    out.extend_from_slice(&dom.elements_by_tag_name(root, text)?);
+    out.extend_from_slice(&dom.elements_by_tag_name_ns(root, None, text)?);
+    out.extend_from_slice(&dom.elements_by_class_name(root, text)?);
+    out.extend_from_slice(&dom.elements_named(root, text, |dom, element| Ok(dom.node(element)?.is_element()))?);
+    out.extend_from_slice(&dom.element_children(root)?);
+    out.extend_from_slice(&dom.query_selector_all(root, &named)?);
+    for one in [dom.get_element_by_id(root, text)?, dom.query_selector(root, &named)?, dom.closest(node, &named)?] {
+        if let Some(element) = one {
+            out.push(element);
+        }
+    }
+    let uri = dom.lookup_namespace_uri(node, Some(text))?;
+    let prefix = dom.lookup_prefix(node, Some(text))?;
+    if dom.compare_document_position(root, node)? & query::DOCUMENT_POSITION_DISCONNECTED != 0 || dom.is_equal_node(root, node)?
+        || dom.is_default_namespace(node, uri.as_deref())? || !dom.contains(root, Some(node))? || prefix.is_some()
+        || dom.classes(node)? == query::ordered_set(text)
+    {
+        out.push(node);
+    }
+    Ok(out)
+}
+
+/// What a node says of itself.
+pub fn described(dom: &Dom, node: NodeId) -> Result<usize, Exception> {
+    let it = dom.node(node)?;
+    let kinds = [
+        it.is_element(), it.is_text(), it.is_document(), it.is_doctype(), it.is_attr(), it.is_fragment(), it.is_character_data(),
+        it.is_html_element(b"p"),
+    ];
+    let mut size = kinds.len().saturating_add(it.node_type() as usize);
+    if let Some(element) = it.element() {
+        if element.is_html(b"p") || element.is_script() {
+            size = size.saturating_add(element.qualified_name().len());
+        }
+    }
+    if it.is_document() {
+        size = size.saturating_add(dom.document_data(node)?.content_type.len());
+    }
+    Ok(size.saturating_add(it.data().map_or(0, |data| data.len())))
+}
+
+/// An event with every listener that hears it.
+pub fn dispatch(dom: &mut Dom, node: NodeId, kind: &[u16]) -> Result<usize, Exception> {
+    let target = Target::Node(node);
+    let id = dom.add_event_listener(target, kind.to_vec(), 1, false, None, false, None)?;
+    let passive = dom.default_passive(kind, target, None)?;
+    let mut event = Event::new(Vec::new(), true, true, passive, 0.0);
+    event.init(kind.to_vec(), true, true);
+    let mut dispatch = Dispatch::start(dom, &mut event, target, Some(Target::Host(1)), None)?;
+    let mut called = event.composed_path().len();
+    for _ in 0..1000 {
+        if dispatch.next(dom, &mut event).is_none() {
+            break;
+        }
+        event.set_canceled();
+        called = called.saturating_add(1);
+    }
+    if let Some(id) = id {
+        dom.remove_listener_by_id(target, id);
+    }
+    dom.remove_event_listener(target, kind, 1, false);
+    dom.remove_all_event_listeners(target);
+    Ok(called.max(dom.all_listeners().len()))
+}
+
+/// An observer of one change.
+pub fn observe(dom: &mut Dom, node: NodeId) -> Result<usize, Exception> {
+    let observer = dom.create_observer();
+    let init = Init {
+        child_list: true,
+        attributes: None,
+        character_data: None,
+        subtree: true,
+        attribute_old_value: None,
+        character_data_old_value: None,
+        attribute_filter: None,
+    };
+    if dom.observe(observer, node, init)?.is_err() {
+        return Ok(0);
+    }
+    dom.replace_all(None, node)?;
+    let mut count = dom.observed().len().max(dom.queued_nodes().len());
+    if dom.has_queued_records() && dom.has_records(observer) && dom.take_microtask_request() {
+        for pending in dom.begin_notify() {
+            count = count.saturating_add(dom.take_records(pending)?.len());
+        }
+    }
+    dom.disconnect(observer)?;
+    Ok(count)
+}
+
+/// Both traversals, whose filter takes the nodes that `show` shows.
+pub fn traverse(dom: &mut Dom, root: NodeId, show: u32) -> Result<Option<NodeId>, Exception> {
+    let iterator = dom.create_node_iterator(root, show)?;
+    let mut answer: Option<(NodeId, FilterResult)> = None;
+    for _ in 0..1000 {
+        match dom.iterate(iterator, true, answer)? {
+            Step::Done(_) => break,
+            Step::Filter(node) => {
+                let shown = traversal::shows(dom, show, node)?;
+                answer = Some((node, if shown { FilterResult::Accept } else { FilterResult::Skip }));
+            }
+        }
+    }
+    dom.end_iterate(iterator)?;
+    let (_, reference, _) = dom.node_iterator_state(iterator)?;
+    if traversal::live_iterators(dom).len() > 0 {
+        dom.drop_node_iterator(iterator);
+    }
+    let mut walker = Walker { root, current: reference.node, what_to_show: show };
+    let (mut walk, step) = Walk::start(dom, &walker, Motion::PreviousNode)?;
+    match step {
+        Step::Done(found) => Ok(found),
+        Step::Filter(_) => match walk.next(dom, &mut walker, FilterResult::Accept)? {
+            Step::Done(found) => Ok(found),
+            Step::Filter(node) => Ok(Some(node)),
+        },
+    }
+}
+
+/// Every check of a name.
+pub fn names(text: &[u16]) -> usize {
+    let checks = [
+        name::is_valid_namespace_prefix(text), name::is_valid_attribute_local_name(text), name::is_valid_element_local_name(text),
+        name::is_valid_doctype_name(text), api::is_xml_name(text), name::is(text, b"x"),
+        name::equal_ignoring_ascii_case(text, &name::ascii_uppercase(text)),
+    ];
+    let mut size = checks.len();
+    if let Ok(found) = name::validate_and_extract(None, text, Context::Element) {
+        size = size.saturating_add(name::qualified_name(&found.prefix, &found.local).len());
+    }
+    let namespace = Namespace::from_url(&name::ascii_lowercase(text));
+    if !namespace.is_none() && !namespace.is_html() {
+        size = size.saturating_add(namespace.url().map_or(0, |url| url.len()));
+    }
+    for &unit in text {
+        if name::is_ascii_whitespace(unit) || name::lower_unit(unit) == name::upper_unit(unit) {
+            size = size.saturating_add(1);
+        }
+    }
+    size.saturating_add(Exception::Stale.name().map_or(0, |it| it.len()))
+}
