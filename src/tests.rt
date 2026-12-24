@@ -1,0 +1,1944 @@
+// Copyright 2026 The nest contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The tests: the rules of the DOM Standard, in sections named by their numbers at commit dcd2afda;
+//! what the host does with events, observers and traversals; and random changes of a tree, after each of which its links agree.
+
+use crate::api::NodeOrString;
+use crate::events::{self, Dispatch, Event, Target};
+use crate::mutate::Effect;
+use crate::name::{self, Context, DomString, NameError, Namespace};
+use crate::node::{Attribute, Dom, Exception, Mode, NodeId, ScriptState, MAX_DEPTH};
+use crate::observe::{Init, Record, RecordKind, TypeError};
+use crate::traversal::{FilterResult, Motion, Pointer, Step, Walk, Walker, SHOW_ALL};
+use std::vec::Vec;
+
+fn s(text: &[u8]) -> DomString {
+    name::ascii(text)
+}
+
+/// The item at `i`; the test fails if there is none.
+#[partial]
+fn at<T: Copy>(list: &[T], i: usize) -> T {
+    *list.get(i).unwrap()
+}
+
+#[partial]
+fn html_document(dom: &mut Dom) -> NodeId {
+    dom.create_html_document(None).ok().unwrap()
+}
+
+#[partial]
+fn element(dom: &mut Dom, document: NodeId, local: &[u8]) -> NodeId {
+    dom.create_element(document, Namespace::Html, None, s(local)).ok().unwrap()
+}
+
+#[partial]
+fn text(dom: &mut Dom, document: NodeId, data: &[u8]) -> NodeId {
+    dom.create_text(document, s(data)).ok().unwrap()
+}
+
+#[partial]
+fn body(dom: &Dom, document: NodeId) -> NodeId {
+    let html = dom.document_element(document).ok().unwrap().unwrap();
+    at(&dom.node(html).ok().unwrap().children, 1)
+}
+
+#[partial]
+fn children(dom: &Dom, node: NodeId) -> Vec<NodeId> {
+    let mut out: Vec<NodeId> = Vec::new();
+    out.extend_from_slice(&dom.node(node).ok().unwrap().children);
+    out
+}
+
+#[test]
+#[partial]
+fn insertion_and_removal_keep_links() {
+    let mut dom = Dom::new();
+    let d = html_document(&mut dom);
+    let b = body(&dom, d);
+    let x = element(&mut dom, d, b"div");
+    let y = element(&mut dom, d, b"span");
+    let t = text(&mut dom, d, b"hi");
+    assert!(dom.append_child(x, b).is_ok());
+    assert!(dom.append_child(t, x).is_ok());
+    assert!(dom.pre_insert(y, x, Some(t)).is_ok());
+    assert!(children(&dom, x) == [y, t]);
+    assert!(dom.parent(y).ok().unwrap() == Some(x));
+    assert!(dom.is_connected(t).ok().unwrap());
+    assert!(dom.pre_remove(y, x).is_ok());
+    assert!(children(&dom, x) == [t]);
+    assert!(dom.parent(y).ok().unwrap() == None);
+    assert!(!dom.is_connected(y).ok().unwrap());
+    // Appending a node that has a parent moves it.
+    assert!(dom.append_child(t, b).is_ok());
+    assert!(children(&dom, x).len() == 0);
+    assert!(dom.node(b).ok().unwrap().children.len() == 2);
+}
+
+#[test]
+#[partial]
+fn invalid_mutations_throw_the_standard_exceptions() {
+    let mut dom = Dom::new();
+    let d = html_document(&mut dom);
+    let b = body(&dom, d);
+    let x = element(&mut dom, d, b"div");
+    let y = element(&mut dom, d, b"div");
+    let t = text(&mut dom, d, b"t");
+    assert!(dom.append_child(x, b).is_ok());
+    assert!(dom.append_child(y, x).is_ok());
+    // An ancestor cannot become its descendant's child, nor a node its own.
+    assert!(dom.append_child(x, y).err() == Some(Exception::HierarchyRequest));
+    assert!(dom.append_child(x, x).err() == Some(Exception::HierarchyRequest));
+    // Text cannot be a child of a document, nor can a document gain a second element.
+    assert!(dom.append_child(t, d).err() == Some(Exception::HierarchyRequest));
+    let z = element(&mut dom, d, b"div");
+    assert!(dom.append_child(z, d).err() == Some(Exception::HierarchyRequest));
+    // A reference child that is not a child.
+    assert!(dom.pre_insert(z, x, Some(b)).err() == Some(Exception::NotFound));
+    assert!(dom.pre_remove(z, x).err() == Some(Exception::NotFound));
+    assert!(dom.replace(z, y, b).err() == Some(Exception::NotFound));
+    // A text node cannot have children.
+    assert!(dom.append_child(z, t).err() == Some(Exception::HierarchyRequest));
+    // Nor does it take one that moves within the tree.
+    assert!(dom.append_child(t, x).is_ok());
+    assert!(dom.move_before(t, y, None).err() == Some(Exception::HierarchyRequest));
+    assert!(dom.remove_self(t).is_ok());
+    // A doctype cannot follow the document element, nor be inserted into an element.
+    let doctype = dom.create_document_type(d, &s(b"html"), &s(b""), &s(b"")).ok().unwrap();
+    assert!(dom.append_child(doctype, d).err() == Some(Exception::HierarchyRequest));
+    assert!(dom.append_child(doctype, x).err() == Some(Exception::HierarchyRequest));
+    // Nothing changed after the failures.
+    assert!(children(&dom, x) == [y]);
+    assert!(dom.node(z).ok().unwrap().parent.is_none());
+    // A fragment with two elements cannot become a document's children.
+    let d2 = dom.create_document(true, b"text/html").ok().unwrap();
+    let f = dom.create_fragment(d2).ok().unwrap();
+    let e1 = element(&mut dom, d2, b"a");
+    let e2 = element(&mut dom, d2, b"b");
+    assert!(dom.append_child(e1, f).is_ok());
+    assert!(dom.append_child(e2, f).is_ok());
+    assert!(dom.append_child(f, d2).err() == Some(Exception::HierarchyRequest));
+    assert!(children(&dom, f) == [e1, e2]);
+    // A template's contents go to the document that adopts them, and stay the template's.
+    let template = element(&mut dom, d2, b"template");
+    let contents = dom.element(template).ok().unwrap().template_contents.unwrap();
+    assert!(dom.append_child(e2, contents).is_ok());
+    assert!(dom.adopt_node(contents, d).ok() == Some(contents));
+    assert!(dom.node(contents).ok().unwrap().document == d && dom.node(e2).ok().unwrap().document == d && dom.node(template).ok().unwrap().document == d2);
+    assert!(dom.append_child(template, contents).err() == Some(Exception::HierarchyRequest));
+    // Documents cannot be adopted; a stale id is refused.
+    assert!(dom.adopt_node(d2, d).err() == Some(Exception::NotSupported));
+    assert!(dom.append_child(1_000_000, b).err() == Some(Exception::Stale));
+}
+
+#[test]
+#[partial]
+fn creation_checks_names() {
+    let mut dom = Dom::new();
+    let d = html_document(&mut dom);
+    assert!(dom.create_element_checked(d, &s(b"")).err() == Some(Exception::InvalidCharacter));
+    assert!(dom.create_element_checked(d, &s(b"a b")).err() == Some(Exception::InvalidCharacter));
+    assert!(dom.create_element_checked(d, &s(b"1a")).err() == Some(Exception::InvalidCharacter));
+    let e = dom.create_element_checked(d, &s(b"DIV")).ok().unwrap();
+    assert!(name::is(&dom.element(e).ok().unwrap().local, b"div"));
+    assert!(dom.element(e).ok().unwrap().namespace == Namespace::Html);
+    let svg = s(b"http://www.w3.org/2000/svg");
+    assert!(dom.create_element_ns(d, None, &s(b"p:a")).err() == Some(Exception::Namespace));
+    assert!(dom.create_element_ns(d, Some(&svg), &s(b"xml:a")).err() == Some(Exception::Namespace));
+    assert!(dom.create_element_ns(d, Some(&svg), &s(b"xmlns")).err() == Some(Exception::Namespace));
+    assert!(dom.create_element_ns(d, Some(&svg), &s(b":a")).err() == Some(Exception::InvalidCharacter));
+    let r = dom.create_element_ns(d, Some(&svg), &s(b"svg:rect")).ok().unwrap();
+    assert!(name::is(&dom.element(r).ok().unwrap().local, b"rect"));
+    assert!(dom.create_processing_instruction_checked(d, &s(b"1x"), &s(b"")).err() == Some(Exception::InvalidCharacter));
+    assert!(dom.create_processing_instruction_checked(d, &s(b"x"), &s(b"a?>b")).err() == Some(Exception::InvalidCharacter));
+    assert!(dom.create_document_type(d, &s(b"a b"), &s(b""), &s(b"")).err() == Some(Exception::InvalidCharacter));
+}
+
+#[test]
+#[partial]
+fn character_data_and_text() {
+    let mut dom = Dom::new();
+    let d = html_document(&mut dom);
+    let b = body(&dom, d);
+    let t = text(&mut dom, d, b"hello world");
+    assert!(dom.append_child(t, b).is_ok());
+    assert!(dom.replace_data(t, 12, 0, &s(b"x")).err() == Some(Exception::IndexSize));
+    assert!(dom.replace_data(t, 5, 6, &s(b"!")).is_ok());
+    assert!(name::is(dom.node(t).ok().unwrap().data().unwrap(), b"hello!"));
+    assert!(dom.split_text(t, 7).err() == Some(Exception::IndexSize));
+    let rest = dom.split_text(t, 2).ok().unwrap();
+    assert!(name::is(dom.node(t).ok().unwrap().data().unwrap(), b"he"));
+    assert!(name::is(dom.node(rest).ok().unwrap().data().unwrap(), b"llo!"));
+    assert!(children(&dom, b) == [t, rest]);
+    let empty = text(&mut dom, d, b"");
+    assert!(dom.append_child(empty, b).is_ok());
+    assert!(dom.normalize(b).is_ok());
+    assert!(children(&dom, b) == [t]);
+    assert!(name::is(dom.node(t).ok().unwrap().data().unwrap(), b"hello!"));
+    assert!(dom.set_text_content(b, &s(b"new")).is_ok());
+    assert!(dom.node(b).ok().unwrap().children.len() == 1);
+    assert!(name::is(&dom.text_content(b).ok().unwrap().unwrap(), b"new"));
+    assert!(dom.text_content(d).ok().unwrap().is_none());
+}
+
+#[test]
+#[partial]
+fn attributes_and_attr_nodes() {
+    let mut dom = Dom::new();
+    let d = html_document(&mut dom);
+    let e = element(&mut dom, d, b"div");
+    assert!(dom.set_attribute(e, &s(b"a b"), s(b"x")).err() == Some(Exception::InvalidCharacter));
+    assert!(dom.set_attribute(e, &s(b"ID"), s(b"x")).is_ok());
+    assert!(dom.get_attribute(e, &s(b"id")).ok().unwrap() == Some(s(b"x")));
+    let attr = dom.get_attribute_node(e, &s(b"id")).ok().unwrap().unwrap();
+    assert!(dom.get_attribute_node(e, &s(b"id")).ok().unwrap() == Some(attr));
+    assert!(dom.set_attr_value(attr, s(b"y")).is_ok());
+    assert!(dom.get_attribute(e, &s(b"id")).ok().unwrap() == Some(s(b"y")));
+    let other = element(&mut dom, d, b"span");
+    assert!(dom.set_attribute_node(other, attr).err() == Some(Exception::InUseAttribute));
+    assert!(dom.remove_attribute_node(e, attr).is_ok());
+    assert!(dom.attr_element(attr).ok().unwrap() == None);
+    assert!(dom.attr_fields(attr).ok().unwrap().value == s(b"y"));
+    assert!(dom.set_attribute_node(other, attr).ok().unwrap() == None);
+    assert!(dom.get_attribute(other, &s(b"id")).ok().unwrap() == Some(s(b"y")));
+    assert!(dom.toggle_attribute(e, &s(b"hidden"), None).ok().unwrap());
+    assert!(dom.has_attribute(e, &s(b"hidden")).ok().unwrap());
+    assert!(!dom.toggle_attribute(e, &s(b"hidden"), None).ok().unwrap());
+    // classList.
+    assert!(dom.token_add(e, b"class", &[s(b"")]).err() == Some(Exception::Syntax));
+    assert!(dom.token_add(e, b"class", &[s(b"a b")]).err() == Some(Exception::InvalidCharacter));
+    assert!(dom.token_add(e, b"class", &[s(b"a"), s(b"b"), s(b"a")]).is_ok());
+    assert!(dom.get_attribute(e, &s(b"class")).ok().unwrap() == Some(s(b"a b")));
+    assert!(dom.token_replace(e, b"class", &s(b"a"), &s(b"c")).ok().unwrap());
+    assert!(dom.get_attribute(e, &s(b"class")).ok().unwrap() == Some(s(b"c b")));
+    assert!(!dom.token_toggle(e, b"class", &s(b"c"), None).ok().unwrap());
+    assert!(dom.get_attribute(e, &s(b"class")).ok().unwrap() == Some(s(b"b")));
+    // dataset.
+    assert!(dom.dataset_set(e, &s(b"fooBar"), s(b"1")).is_ok());
+    assert!(dom.get_attribute(e, &s(b"data-foo-bar")).ok().unwrap() == Some(s(b"1")));
+    assert!(dom.dataset_set(e, &s(b"a-b"), s(b"1")).err() == Some(Exception::Syntax));
+    let entries = dom.dataset(e).ok().unwrap();
+    assert!(entries.len() == 1 && entries[0].0 == s(b"fooBar"));
+}
+
+#[test]
+#[partial]
+fn mutation_records_in_order() {
+    let mut dom = Dom::new();
+    let d = html_document(&mut dom);
+    let b = body(&dom, d);
+    let observer = dom.create_observer();
+    let init = Init {
+        child_list: true,
+        attributes: Some(true),
+        character_data: Some(true),
+        subtree: true,
+        attribute_old_value: Some(true),
+        character_data_old_value: Some(true),
+        attribute_filter: None,
+    };
+    assert!(dom.observe(observer, b, init).ok().unwrap().is_ok());
+    let x = element(&mut dom, d, b"div");
+    assert!(dom.append_child(x, b).is_ok());
+    assert!(dom.set_attribute(x, &s(b"title"), s(b"one")).is_ok());
+    assert!(dom.set_attribute(x, &s(b"title"), s(b"two")).is_ok());
+    let t = text(&mut dom, d, b"a");
+    assert!(dom.append_child(t, x).is_ok());
+    assert!(dom.set_data(t, &s(b"b")).is_ok());
+    assert!(dom.take_microtask_request());
+    let records = dom.take_records(observer).ok().unwrap();
+    assert!(records.len() == 5);
+    assert!(records[0].kind == RecordKind::ChildList && records[0].added == [x] && records[0].target == b);
+    assert!(records[1].kind == RecordKind::Attributes && records[1].old_value.is_none());
+    assert!(records[2].kind == RecordKind::Attributes && records[2].old_value == Some(s(b"one")));
+    assert!(records[3].kind == RecordKind::ChildList && records[3].target == x);
+    assert!(records[4].kind == RecordKind::CharacterData && records[4].old_value == Some(s(b"a")));
+    // Options that are inconsistent are a TypeError.
+    let bad = Init {
+        child_list: false,
+        attributes: Some(false),
+        character_data: None,
+        subtree: false,
+        attribute_old_value: Some(true),
+        character_data_old_value: None,
+        attribute_filter: None,
+    };
+    assert!(dom.observe(observer, b, bad).ok().unwrap().is_err());
+    // A removed subtree stays observed through transient registrations until the observers are notified.
+    assert!(dom.pre_remove(x, b).is_ok());
+    let _ = dom.take_records(observer);
+    assert!(dom.set_attribute(x, &s(b"title"), s(b"three")).is_ok());
+    assert!(dom.take_records(observer).ok().unwrap().len() == 1);
+    let pending = dom.begin_notify();
+    assert!(pending == [observer]);
+    assert!(dom.set_attribute(x, &s(b"title"), s(b"four")).is_ok());
+    assert!(dom.take_records(observer).ok().unwrap().len() == 0);
+}
+
+#[test]
+#[partial]
+fn clone_compare_and_equality() {
+    let mut dom = Dom::new();
+    let d = html_document(&mut dom);
+    let b = body(&dom, d);
+    let x = element(&mut dom, d, b"div");
+    let t = text(&mut dom, d, b"a");
+    assert!(dom.append_child(x, b).is_ok());
+    assert!(dom.append_child(t, x).is_ok());
+    assert!(dom.set_attribute(x, &s(b"id"), s(b"i")).is_ok());
+    let copy = dom.clone_node(x, None, true).ok().unwrap();
+    assert!(copy != x);
+    assert!(dom.is_equal_node(copy, x).ok().unwrap());
+    assert!(dom.node(copy).ok().unwrap().parent.is_none());
+    assert!(dom.set_attribute(copy, &s(b"id"), s(b"j")).is_ok());
+    assert!(!dom.is_equal_node(copy, x).ok().unwrap());
+    let shallow = dom.clone_node(x, None, false).ok().unwrap();
+    assert!(dom.node(shallow).ok().unwrap().children.len() == 0);
+    use crate::query::*;
+    assert!(dom.compare_document_position(x, t).ok().unwrap() == DOCUMENT_POSITION_CONTAINED_BY | DOCUMENT_POSITION_FOLLOWING);
+    assert!(dom.compare_document_position(t, x).ok().unwrap() == DOCUMENT_POSITION_CONTAINS | DOCUMENT_POSITION_PRECEDING);
+    let disconnected = dom.compare_document_position(x, copy).ok().unwrap();
+    assert!(disconnected & DOCUMENT_POSITION_DISCONNECTED != 0 && disconnected & DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC != 0);
+    assert!(dom.get_element_by_id(d, &s(b"i")).ok().unwrap() == Some(x));
+    assert!(dom.elements_by_tag_name(d, &s(b"DIV")).ok().unwrap() == [x]);
+}
+
+#[test]
+#[partial]
+fn parent_and_child_node_methods() {
+    let mut dom = Dom::new();
+    let d = html_document(&mut dom);
+    let b = body(&dom, d);
+    let x = element(&mut dom, d, b"p");
+    let y = element(&mut dom, d, b"i");
+    assert!(dom.append(b, Vec::from([NodeOrString::Node(x), NodeOrString::String(s(b"t"))])).is_ok());
+    assert!(dom.node(b).ok().unwrap().children.len() == 2);
+    assert!(dom.before(x, Vec::from([NodeOrString::Node(y)])).is_ok());
+    assert!(at(&dom.node(b).ok().unwrap().children, 0) == y);
+    assert!(dom.replace_with(y, Vec::from([NodeOrString::String(s(b"u"))])).is_ok());
+    assert!(dom.node(y).ok().unwrap().parent.is_none());
+    assert!(dom.replace_children(b, Vec::new()).is_ok());
+    assert!(dom.node(b).ok().unwrap().children.len() == 0);
+    assert!(dom.insert_adjacent(b, &s(b"nowhere"), x).err() == Some(Exception::Syntax));
+}
+
+/// A host for dispatch tests: records the listeners called, in order, by callback number.
+#[derive(Drop)]
+struct Recorder {
+    calls: Vec<(u64, u16, Option<Target>)>,
+    stop_at: u64,
+    cancel_at: u64,
+}
+
+impl Recorder {
+    /// Dispatches the event as a host does, each listener recorded in place of being called: whether it was not canceled.
+    fn dispatch(&mut self, dom: &mut Dom, event: &mut Event, target: Target) -> Result<bool, Exception> {
+        let mut dispatch = Dispatch::start(dom, event, target, Some(Target::Host(7)), None)?;
+        for _ in 0..100 {
+            let Some(listener) = dispatch.next(dom, event) else { return Ok(!event.canceled) };
+            self.calls.push((listener.callback, event.event_phase, event.current_target));
+            if listener.callback == self.stop_at {
+                event.stop_propagation = true;
+            }
+            if listener.callback == self.cancel_at {
+                event.set_canceled();
+            }
+        }
+        Err(Exception::Corrupt)
+    }
+}
+
+#[test]
+#[partial]
+fn event_dispatch_order_and_flags() {
+    let mut dom = Dom::new();
+    let d = html_document(&mut dom);
+    let b = body(&dom, d);
+    let x = element(&mut dom, d, b"div");
+    assert!(dom.append_child(x, b).is_ok());
+    let click = s(b"click");
+    assert!(dom.add_event_listener(Target::Host(7), click.clone(), 1, true, None, false, None).is_ok());
+    assert!(dom.add_event_listener(Target::Node(b), click.clone(), 2, true, None, false, None).is_ok());
+    assert!(dom.add_event_listener(Target::Node(x), click.clone(), 3, false, None, false, None).is_ok());
+    assert!(dom.add_event_listener(Target::Node(x), click.clone(), 4, true, None, true, None).is_ok());
+    assert!(dom.add_event_listener(Target::Node(b), click.clone(), 5, false, None, false, None).is_ok());
+    // An equal listener is not added twice.
+    assert!(dom.add_event_listener(Target::Node(b), click.clone(), 5, false, None, false, None).ok().unwrap().is_none());
+    let mut host = Recorder { calls: Vec::new(), stop_at: 0, cancel_at: 3 };
+    let mut event = Event::new(click.clone(), true, true, false, 0.0);
+    let not_canceled = host.dispatch(&mut dom, &mut event, Target::Node(x)).ok().unwrap();
+    assert!(!not_canceled);
+    // At the target, its capturing listeners run in the capturing pass, before its others.
+    let order: Vec<u64> = host.calls.iter().map(|c| c.0).collect();
+    assert!(order == [1, 2, 4, 3, 5]);
+    assert!(at(&host.calls, 0).1 == events::CAPTURING_PHASE);
+    assert!(at(&host.calls, 2).1 == events::AT_TARGET && at(&host.calls, 3).1 == events::AT_TARGET);
+    assert!(at(&host.calls, 4).1 == events::BUBBLING_PHASE);
+    assert!(event.event_phase == events::NONE && event.current_target.is_none() && event.target == Some(Target::Node(x)));
+    // The once listener (4) is gone; stopPropagation at the target ends the dispatch after the target.
+    let mut host = Recorder { calls: Vec::new(), stop_at: 3, cancel_at: 0 };
+    let mut event = Event::new(click.clone(), true, true, false, 0.0);
+    assert!(host.dispatch(&mut dom, &mut event, Target::Node(x)).ok().unwrap());
+    let order: Vec<u64> = host.calls.iter().map(|c| c.0).collect();
+    assert!(order == [1, 2, 3]);
+    // A non-bubbling event skips the bubbling phase; dispatching a dispatching event is refused.
+    let mut host = Recorder { calls: Vec::new(), stop_at: 0, cancel_at: 0 };
+    let mut event = Event::new(click.clone(), false, false, false, 0.0);
+    assert!(host.dispatch(&mut dom, &mut event, Target::Node(x)).ok().unwrap());
+    let order: Vec<u64> = host.calls.iter().map(|c| c.0).collect();
+    assert!(order == [1, 2, 3]);
+    event.dispatching = true;
+    assert!(host.dispatch(&mut dom, &mut event, Target::Node(x)).err() == Some(Exception::InvalidState));
+}
+
+/// The answer for `node` of a filter that rejects `x` elements and skips `s` ones.
+#[partial]
+fn answer(dom: &Dom, node: NodeId) -> FilterResult {
+    match dom.node(node).ok().unwrap().element() {
+        Some(e) if name::is(&e.local, b"x") => FilterResult::Reject,
+        Some(e) if name::is(&e.local, b"s") => FilterResult::Skip,
+        _ => FilterResult::Accept,
+    }
+}
+
+/// Runs a TreeWalker's method as a host does.
+#[partial]
+fn walk(dom: &Dom, walker: &mut Walker, motion: Motion) -> Option<NodeId> {
+    let (mut walk, mut step) = Walk::start(dom, walker, motion).ok().unwrap();
+    for _ in 0..1000 {
+        match step {
+            Step::Done(found) => return found,
+            Step::Filter(node) => step = walk.next(dom, walker, answer(dom, node)).ok().unwrap(),
+        }
+    }
+    panic!("the walk ends")
+}
+
+/// Runs a NodeIterator's method as a host does, with no filter.
+#[partial]
+fn iterate(dom: &mut Dom, iterator: usize, next: bool) -> Option<NodeId> {
+    match dom.iterate(iterator, next, None).ok().unwrap() {
+        Step::Done(found) => found,
+        Step::Filter(node) => match dom.iterate(iterator, next, Some((node, FilterResult::Accept))).ok().unwrap() {
+            Step::Done(found) => found,
+            Step::Filter(_) => panic!("an accepted node ends the traversal"),
+        },
+    }
+}
+
+#[test]
+#[partial]
+fn traversal_follows_removals() {
+    let mut dom = Dom::new();
+    let d = html_document(&mut dom);
+    let b = body(&dom, d);
+    let a = element(&mut dom, d, b"a");
+    let x = element(&mut dom, d, b"x");
+    let c = element(&mut dom, d, b"c");
+    let inner = element(&mut dom, d, b"i");
+    assert!(dom.append_child(a, b).is_ok());
+    assert!(dom.append_child(x, b).is_ok());
+    assert!(dom.append_child(inner, x).is_ok());
+    assert!(dom.append_child(c, b).is_ok());
+    let it = dom.create_node_iterator(b, SHOW_ALL).ok().unwrap();
+    assert!(iterate(&mut dom, it, true) == Some(b));
+    assert!(iterate(&mut dom, it, true) == Some(a));
+    assert!(iterate(&mut dom, it, true) == Some(x));
+    // Removing the reference node moves the reference back to its previous sibling.
+    assert!(dom.pre_remove(x, b).is_ok());
+    let (_, reference, _) = dom.node_iterator_state(it).ok().unwrap();
+    assert!(reference.node == a && !reference.before);
+    assert!(iterate(&mut dom, it, true) == Some(c));
+    // A TreeWalker skips the subtree of a rejected node.
+    assert!(dom.append_child(x, b).is_ok());
+    let mut walker = Walker { root: b, current: b, what_to_show: SHOW_ALL };
+    let mut seen: Vec<NodeId> = Vec::new();
+    for _ in 0..10 {
+        let Some(n) = walk(&dom, &mut walker, Motion::NextNode) else { break };
+        seen.push(n);
+    }
+    assert!(seen == [a, c]);
+}
+
+/// A small deterministic generator for the property test.
+#[derive(Drop)]
+struct Rng {
+    state: u64,
+}
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.state ^= self.state << 13;
+        self.state ^= self.state >> 7;
+        self.state ^= self.state << 17;
+        self.state
+    }
+    fn below(&mut self, n: usize) -> usize {
+        if n == 0 { 0 } else { (self.next() % n as u64) as usize }
+    }
+}
+
+/// The tree's invariants hold for every node: parent and child links agree, each node is a child of its parent
+/// exactly once, no walk up from a node meets it again or passes MAX_DEPTH (acyclic), and every node of a tree
+/// has the node document of the tree's root.
+#[partial]
+fn check_invariants(dom: &Dom, nodes: &[NodeId]) {
+    for &n in nodes {
+        let node = dom.node(n).ok().unwrap();
+        for &c in &node.children {
+            assert!(dom.node(c).ok().unwrap().parent == Some(n));
+        }
+        if let Some(p) = node.parent {
+            let siblings = &dom.node(p).ok().unwrap().children;
+            let mut found = false;
+            for &s in siblings {
+                if s == n {
+                    assert!(!found);
+                    found = true;
+                }
+            }
+            assert!(found);
+        }
+        let mut at = n;
+        let mut depth = 0;
+        while let Some(p) = dom.node(at).ok().unwrap().parent {
+            assert!(p != n);
+            assert!(depth < MAX_DEPTH);
+            depth += 1;
+            at = p;
+        }
+        let root = at;
+        let root_node = dom.node(root).ok().unwrap();
+        let root_document = if root_node.is_document() { root } else { root_node.document };
+        assert!(node.document == root_document);
+        if node.is_document() {
+            assert!(node.document == n);
+        }
+    }
+}
+
+#[test]
+#[partial]
+fn random_mutations_keep_the_tree_invariants() {
+    let mut seed = 1;
+    while seed <= 8 {
+        let mut dom = Dom::new();
+        let mut rng = Rng { state: 0x9E3779B97F4A7C15 ^ seed };
+        let d1 = html_document(&mut dom);
+        let d2 = html_document(&mut dom);
+        let mut nodes: Vec<NodeId> = Vec::new();
+        for n in dom.subtree(d1).ok().unwrap() {
+            nodes.push(n);
+        }
+        for n in dom.subtree(d2).ok().unwrap() {
+            nodes.push(n);
+        }
+        let mut step = 0;
+        while step < 2000 {
+            let a = at(&nodes, rng.below(nodes.len()));
+            let b = at(&nodes, rng.below(nodes.len()));
+            let c = at(&nodes, rng.below(nodes.len()));
+            let document = if rng.below(2) == 0 { d1 } else { d2 };
+            let result = match rng.below(15) {
+                0 => dom.create_element(document, Namespace::Html, None, s(b"e")).map(|n| nodes.push(n)),
+                1 => dom.create_text(document, s(b"t")).map(|n| nodes.push(n)),
+                2 => dom.create_fragment(document).map(|n| nodes.push(n)),
+                3 => dom.append_child(a, b).map(|_| ()),
+                4 => dom.pre_insert(a, b, Some(c)).map(|_| ()),
+                5 => dom.pre_remove(a, b).map(|_| ()),
+                6 => dom.replace(a, b, c).map(|_| ()),
+                7 => dom.move_before(a, b, Some(c)),
+                8 => dom.adopt_node(a, document).map(|_| ()),
+                9 => dom.clone_node(a, Some(document), true).map(|n| nodes.push(n)),
+                10 => dom.insert(a, b, if rng.below(2) == 0 { None } else { Some(c) }, false),
+                11 => dom.replace_all(Some(a), b),
+                12 => dom.append(b, vec![NodeOrString::Node(a), NodeOrString::String(s(b"y")), NodeOrString::Node(c)]),
+                13 => dom.replace_with(a, vec![NodeOrString::Node(b), NodeOrString::Node(c)]),
+                _ => dom.set_text_content(a, &s(b"x")),
+            };
+            // Failures are allowed (most random operations are invalid); the tree must stay sound either way.
+            match result {
+                Err(Exception::Corrupt) | Err(Exception::Stale) => assert!(false),
+                _ => {}
+            }
+            check_invariants(&dom, &nodes);
+            step += 1;
+        }
+        seed += 1;
+    }
+}
+
+#[test]
+#[partial]
+fn depth_limit_is_enforced() {
+    let mut dom = Dom::new();
+    let d = html_document(&mut dom);
+    let mut parent = body(&dom, d);
+    let mut depth = dom.depth(parent).ok().unwrap();
+    while depth < MAX_DEPTH {
+        let e = element(&mut dom, d, b"div");
+        assert!(dom.append_child(e, parent).is_ok());
+        parent = e;
+        depth += 1;
+    }
+    let one_more = element(&mut dom, d, b"div");
+    assert!(dom.append_child(one_more, parent).err() == Some(Exception::ResourceLimit));
+    assert!(dom.node(one_more).ok().unwrap().parent.is_none());
+}
+
+#[test]
+#[partial]
+fn processing_instruction_attributes_follow_the_pseudo_attribute_rules() {
+    let mut dom = Dom::new();
+    let d = html_document(&mut dom);
+    let pi = dom.create_processing_instruction_checked(d, &s(b"x"), &s(b" a=\"1\" b='&lt;&#65;&#x42;&quot;' ")).ok().unwrap();
+    assert!(dom.pi_attribute_names(pi).ok().unwrap() == [s(b"a"), s(b"b")]);
+    assert!(dom.pi_get_attribute(pi, &s(b"b")).ok().unwrap() == Some(s(b"<AB\"")));
+    // Pseudo-attributes must be separated, unique and well-formed; otherwise the map is empty.
+    let bad = [
+        &b"a=\"1\"b=\"2\""[..], &b"a=\"1\" a=\"2\""[..], &b"a=1"[..], &b"a=\"<\""[..], &b"a=\"&#0;\""[..], &b"a=\"&nbsp;\""[..],
+        &b"1a=\"x\""[..], &b"a=\"x"[..],
+    ];
+    for data in bad {
+        let p = dom.create_processing_instruction_checked(d, &s(b"x"), &s(data)).ok().unwrap();
+        assert!(!dom.pi_has_attributes(p).ok().unwrap());
+    }
+    // Setting an attribute writes the data from the map; changing the data reads the map from it.
+    assert!(dom.pi_set_attribute(pi, &s(b"c"), s(b"&\"")).is_ok());
+    assert!(dom.node(pi).ok().unwrap().data().unwrap() == &s(b"a=\"1\" b=\"&lt;AB&quot;\" c=\"&amp;&quot;\""));
+    assert!(dom.pi_set_attribute(pi, &s(b"c d"), s(b"x")).err() == Some(Exception::InvalidCharacter));
+    assert!(!dom.pi_toggle_attribute(pi, &s(b"a"), None).ok().unwrap());
+    assert!(dom.pi_get_attribute(pi, &s(b"a")).ok().unwrap().is_none());
+    assert!(dom.set_data(pi, &s(b"z='9'")).is_ok());
+    assert!(dom.pi_attribute_names(pi).ok().unwrap() == [s(b"z")]);
+    let copy = dom.clone_node(pi, None, false).ok().unwrap();
+    assert!(dom.pi_get_attribute(copy, &s(b"z")).ok().unwrap() == Some(s(b"9")));
+}
+
+#[test]
+#[partial]
+fn a_released_tree_takes_its_attrs_and_template_contents_and_leaves_what_others_use() {
+    let mut dom = Dom::new();
+    let d = html_document(&mut dom);
+    let kept = element(&mut dom, d, b"template");
+    let before = dom.live();
+    let top = element(&mut dom, d, b"div");
+    let template = element(&mut dom, d, b"template");
+    assert!(dom.append_child(template, top).is_ok());
+    assert!(dom.set_attribute(template, &name::ascii(b"id"), name::ascii(b"x")).is_ok());
+    let attr = dom.get_attribute_node(template, &name::ascii(b"id")).ok().unwrap().unwrap();
+    let contents = dom.element(template).ok().unwrap().template_contents.unwrap();
+    let inner = element(&mut dom, d, b"b");
+    assert!(dom.append_child(inner, contents).is_ok());
+    // An Attr and a template's contents are held by the tree of their element.
+    assert!(dom.holder(attr).ok() == Some(top) && dom.holder(inner).ok() == Some(top) && dom.holder(kept).ok() == Some(kept));
+    // The document that owns templates' contents stays while another template needs it.
+    let owner = dom.node(contents).ok().unwrap().document;
+    assert!(dom.release_tree(owner).is_ok() && dom.node(owner).is_ok());
+    assert!(dom.release_tree(top).is_ok());
+    for &gone in &[top, template, attr, contents, inner] {
+        assert!(dom.node(gone).is_err());
+    }
+    assert!(dom.live() == before && dom.node(kept).is_ok() && dom.node(d).is_ok());
+    assert!(dom.release_tree(top).err() == Some(Exception::Stale));
+}
+
+#[test]
+#[partial]
+fn a_dispatch_follows_what_its_listeners_change() {
+    let mut dom = Dom::new();
+    let d = html_document(&mut dom);
+    let b = body(&dom, d);
+    let kind = s(b"animationend");
+    for callback in 1..4 {
+        assert!(dom.add_event_listener(Target::Node(b), kind.clone(), callback, false, Some(callback == 1), false, None).is_ok());
+    }
+    let mut event = Event::new(kind.clone(), true, true, false, 0.0);
+    let mut dispatch = Dispatch::start(&dom, &mut event, Target::Node(b), None, None).ok().unwrap();
+    // While an event is dispatched it cannot be dispatched again.
+    assert!(Dispatch::start(&dom, &mut event, Target::Node(b), None, None).err() == Some(Exception::InvalidState));
+    assert!(dispatch.next(&mut dom, &mut event).unwrap().callback == 1);
+    // A passive listener cancels nothing; one that is removed is not called, nor one that is added.
+    event.set_canceled();
+    assert!(!event.canceled);
+    dom.remove_event_listener(Target::Node(b), &kind, 2, false);
+    assert!(dom.add_event_listener(Target::Node(b), kind.clone(), 9, false, None, false, None).is_ok());
+    assert!(dispatch.next(&mut dom, &mut event).unwrap().callback == 3);
+    event.set_canceled();
+    assert!(event.canceled);
+    event.stop_immediate_propagation = true;
+    event.stop_propagation = true;
+    assert!(dispatch.next(&mut dom, &mut event).is_none());
+    assert!(!event.dispatching && !event.stop_propagation && event.event_phase == events::NONE);
+    // A trusted event that no listener of its type hears is tried by its legacy type, and has its own again after.
+    assert!(dom.add_event_listener(Target::Node(d), s(b"webkitAnimationEnd"), 5, false, None, false, None).is_ok());
+    let mut trusted = Event::new(kind.clone(), true, false, false, 0.0);
+    trusted.is_trusted = true;
+    let mut dispatch = Dispatch::start(&dom, &mut trusted, Target::Node(d), None, None).ok().unwrap();
+    assert!(dispatch.next(&mut dom, &mut trusted).unwrap().callback == 5 && trusted.event_type == s(b"webkitAnimationEnd"));
+    assert!(dispatch.next(&mut dom, &mut trusted).is_none() && trusted.event_type == kind);
+}
+
+#[test]
+#[partial]
+fn a_walker_sees_through_skipped_nodes_and_never_into_rejected_ones() {
+    // root(a, s(b, c), x(d), e(f))
+    let mut dom = Dom::new();
+    let doc = html_document(&mut dom);
+    let root = body(&dom, doc);
+    let a = element(&mut dom, doc, b"a");
+    let skipped = element(&mut dom, doc, b"s");
+    let b = element(&mut dom, doc, b"b");
+    let c = element(&mut dom, doc, b"c");
+    let rejected = element(&mut dom, doc, b"x");
+    let d = element(&mut dom, doc, b"d");
+    let e = element(&mut dom, doc, b"e");
+    let f = element(&mut dom, doc, b"f");
+    for &(child, parent) in &[(a, root), (skipped, root), (b, skipped), (c, skipped), (rejected, root), (d, rejected), (e, root), (f, e)] {
+        assert!(dom.append_child(child, parent).is_ok());
+    }
+    let mut w = Walker { root, current: root, what_to_show: SHOW_ALL };
+    assert!(walk(&dom, &mut w, Motion::ParentNode).is_none() && walk(&dom, &mut w, Motion::NextSibling).is_none());
+    assert!(walk(&dom, &mut w, Motion::FirstChild) == Some(a));
+    // The children of a skipped node stand in its place, among its siblings.
+    assert!(walk(&dom, &mut w, Motion::NextSibling) == Some(b) && walk(&dom, &mut w, Motion::NextSibling) == Some(c));
+    assert!(walk(&dom, &mut w, Motion::NextSibling) == Some(e) && walk(&dom, &mut w, Motion::NextSibling).is_none());
+    assert!(walk(&dom, &mut w, Motion::PreviousSibling) == Some(c) && walk(&dom, &mut w, Motion::ParentNode) == Some(root));
+    assert!(walk(&dom, &mut w, Motion::LastChild) == Some(e) && walk(&dom, &mut w, Motion::LastChild) == Some(f));
+    // A sibling is not looked for beyond a parent that the filter accepts.
+    assert!(walk(&dom, &mut w, Motion::PreviousSibling).is_none() && w.current == f);
+    // Backwards, a node comes after its descendants.
+    let mut back: Vec<NodeId> = Vec::new();
+    for _ in 0..10 {
+        let Some(n) = walk(&dom, &mut w, Motion::PreviousNode) else { break };
+        back.push(n);
+    }
+    assert!(back == [e, c, b, a, root]);
+    let mut forth: Vec<NodeId> = Vec::new();
+    for _ in 0..10 {
+        let Some(n) = walk(&dom, &mut w, Motion::NextNode) else { break };
+        forth.push(n);
+    }
+    assert!(forth == [a, b, c, e, f]);
+    // A filter that removes the node it accepts still gives that node, and the iterator goes on from where it was.
+    let it = dom.create_node_iterator(skipped, SHOW_ALL).ok().unwrap();
+    assert!(iterate(&mut dom, it, true) == Some(skipped));
+    assert!(dom.iterate(it, true, None).ok() == Some(Step::Filter(b)));
+    assert!(dom.pre_remove(b, skipped).is_ok());
+    assert!(dom.iterate(it, true, Some((b, FilterResult::Accept))).ok() == Some(Step::Done(Some(b))));
+    assert!(iterate(&mut dom, it, true) == Some(c));
+    // An iterator goes both ways over the same nodes.
+    let it = dom.create_node_iterator(e, SHOW_ALL).ok().unwrap();
+    assert!(iterate(&mut dom, it, true) == Some(e) && iterate(&mut dom, it, true) == Some(f) && iterate(&mut dom, it, true).is_none());
+    assert!(iterate(&mut dom, it, false) == Some(f) && iterate(&mut dom, it, false) == Some(e) && iterate(&mut dom, it, false).is_none());
+}
+
+#[test]
+#[partial]
+fn a_note_is_of_an_attributes_value() {
+    let mut dom = Dom::new();
+    let doc = html_document(&mut dom);
+    let e = element(&mut dom, doc, b"p");
+    let noted = |dom: &Dom, n: NodeId| dom.attribute_note(n, b"style").ok().unwrap().map(|it| it.to_vec());
+    assert!(dom.set_attribute_note(e, b"style", Some(s(b"n"))) == Err(Exception::NotFound));
+    assert!(dom.set_attribute_value(e, &s(b"style"), s(b"a")).is_ok() && noted(&dom, e).is_none());
+    assert!(dom.set_attribute_note(e, b"style", Some(s(b"n"))).is_ok() && noted(&dom, e) == Some(s(b"n")));
+    // Another attribute changes nothing, and a clone has the attribute as it is.
+    assert!(dom.set_attribute_value(e, &s(b"id"), s(b"b")).is_ok() && noted(&dom, e) == Some(s(b"n")));
+    let copy = dom.clone_node(e, None, true).ok().unwrap();
+    assert!(dom.set_attribute_value(e, &s(b"style"), s(b"a")).is_ok() && noted(&dom, e).is_none());
+    assert!(noted(&dom, copy) == Some(s(b"n")));
+}
+
+// ---- The DOM Standard, by section.
+
+#[partial]
+fn put(dom: &mut Dom, node: NodeId, parent: NodeId) {
+    assert!(dom.append_child(node, parent).is_ok());
+}
+
+/// An observer of everything in the tree of `node`.
+#[partial]
+fn watch(dom: &mut Dom, node: NodeId) -> usize {
+    let observer = dom.create_observer();
+    let all = Init {
+        child_list: true,
+        attributes: None,
+        character_data: None,
+        subtree: true,
+        attribute_old_value: Some(true),
+        character_data_old_value: Some(true),
+        attribute_filter: None,
+    };
+    assert!(dom.observe(observer, node, all).ok().unwrap().is_ok());
+    observer
+}
+
+const ONLY_CHILDREN: Init = Init {
+    child_list: true,
+    attributes: None,
+    character_data: None,
+    subtree: false,
+    attribute_old_value: None,
+    character_data_old_value: None,
+    attribute_filter: None,
+};
+
+#[partial]
+fn is_list_record(record: &Record, target: NodeId, added: &[NodeId], removed: &[NodeId], previous: Option<NodeId>, next: Option<NodeId>) -> bool {
+    record.kind == RecordKind::ChildList && record.target == target && record.added == added && record.removed == removed
+        && record.previous == previous && record.next == next
+}
+
+#[test]
+#[partial]
+fn section_1_4_names_are_checked() {
+    let good_elements: [&[u8]; 5] = [b"a", b"a=b", b"_x-1.y", b":a", b"a<b"];
+    for text in good_elements {
+        assert!(name::is_valid_element_local_name(&s(text)));
+    }
+    let bad_elements: [&[u8]; 7] = [b"", b"a b", b"a/b", b"a>b", b"1a", b"-a", b"_a=b"];
+    for text in bad_elements {
+        assert!(!name::is_valid_element_local_name(&s(text)));
+    }
+    assert!(name::is_valid_element_local_name(&[0xE9, 0x31]) && !name::is_valid_element_local_name(&[0x61, 0]));
+    assert!(name::is_valid_attribute_local_name(&s(b"1<a")) && !name::is_valid_attribute_local_name(&s(b"a=b")) && !name::is_valid_attribute_local_name(&s(b"")));
+    assert!(name::is_valid_doctype_name(&s(b"")) && name::is_valid_doctype_name(&s(b"a/b")) && !name::is_valid_doctype_name(&s(b"a>b")));
+    // "Validate and extract".
+    let xmlns = s(name::XMLNS_NS);
+    let other = s(b"urn:x");
+    let found = name::validate_and_extract(Some(&other), &s(b"p:q:r"), Context::Attribute).ok().unwrap();
+    assert!(found.prefix == Some(s(b"p")) && found.local == s(b"q:r") && found.namespace == Namespace::Other(s(b"urn:x")));
+    assert!(name::validate_and_extract(Some(&s(b"")), &s(b"p:q"), Context::Element).err() == Some(NameError::Namespace));
+    assert!(name::validate_and_extract(Some(&s(name::XML_NS)), &s(b"xml:a"), Context::Element).is_ok());
+    assert!(name::validate_and_extract(Some(&other), &s(b"xmlns:a"), Context::Attribute).err() == Some(NameError::Namespace));
+    assert!(name::validate_and_extract(Some(&xmlns), &s(b"a"), Context::Attribute).err() == Some(NameError::Namespace));
+    assert!(name::validate_and_extract(Some(&xmlns), &s(b"xmlns"), Context::Attribute).is_ok());
+    assert!(name::validate_and_extract(Some(&xmlns), &s(b"xmlns:a"), Context::Attribute).is_ok());
+    assert!(name::validate_and_extract(Some(&other), &s(b"p:"), Context::Element).err() == Some(NameError::InvalidCharacter));
+}
+
+#[test]
+#[partial]
+fn section_2_7_listeners_are_kept_apart_by_type_callback_and_capture() {
+    let mut dom = Dom::new();
+    let d = html_document(&mut dom);
+    let b = body(&dom, d);
+    let there = Target::Node(b);
+    let kind = s(b"go");
+    assert!(dom.add_event_listener(there, kind.clone(), 1, false, None, false, None).ok().unwrap().is_some());
+    assert!(dom.add_event_listener(there, kind.clone(), 1, true, None, false, None).ok().unwrap().is_some());
+    assert!(dom.add_event_listener(there, s(b"Go"), 1, false, None, false, None).ok().unwrap().is_some());
+    assert!(dom.add_event_listener(there, kind.clone(), 1, false, Some(true), true, None).ok().unwrap().is_none());
+    dom.remove_event_listener(there, &kind, 1, true);
+    let left: Vec<(bool, DomString)> = at_list(&dom, there).iter().map(|l| (l.capture, l.event_type.clone())).collect();
+    assert!(left == [(false, s(b"go")), (false, s(b"Go"))]);
+    // "The default passive value": of touch and wheel events on a window, a document, its document element and its body.
+    let html = dom.document_element(d).ok().unwrap().unwrap();
+    let x = element(&mut dom, d, b"p");
+    for (target, passive) in [(Target::Host(1), true), (Target::Node(d), true), (Target::Node(html), true), (there, true), (Target::Node(x), false)] {
+        for kind in [&b"touchstart"[..], &b"touchmove"[..], &b"wheel"[..], &b"mousewheel"[..]] {
+            assert!(dom.default_passive(&s(kind), target, Some(b)) == Ok(passive));
+        }
+        assert!(dom.default_passive(&s(b"touchend"), target, Some(b)) == Ok(false));
+    }
+    assert!(dom.add_event_listener(Target::Node(1_000_000), kind, 1, false, None, false, None).err() == Some(Exception::Stale));
+}
+
+#[partial]
+fn at_list(dom: &Dom, target: Target) -> Vec<crate::events::Listener> {
+    for (at, list) in dom.all_listeners() {
+        if *at == target {
+            return list.clone();
+        }
+    }
+    Vec::new()
+}
+
+#[test]
+#[partial]
+fn section_2_9_the_path_goes_from_the_target_to_the_window() {
+    let mut dom = Dom::new();
+    let d = html_document(&mut dom);
+    let b = body(&dom, d);
+    let html = dom.document_element(d).ok().unwrap().unwrap();
+    let window = Target::Host(7);
+    let mut event = Event::new(s(b"x"), false, false, false, 0.0);
+    let mut dispatch = Dispatch::start(&dom, &mut event, Target::Node(b), Some(window), None).ok().unwrap();
+    assert!(event.dispatching && event.composed_path() == [Target::Node(b), Target::Node(html), Target::Node(d), window]);
+    assert!(dispatch.next(&mut dom, &mut event).is_none() && event.composed_path().len() == 0);
+    // A load event does not reach the window.
+    let mut load = Event::new(s(b"load"), false, false, false, 0.0);
+    assert!(Dispatch::start(&dom, &mut load, Target::Node(b), Some(window), None).is_ok());
+    assert!(load.composed_path() == [Target::Node(b), Target::Node(html), Target::Node(d)]);
+    // Another target may be shown, and listeners of an object of the host's have a path of one.
+    let mut shown = Event::new(s(b"load"), false, false, false, 0.0);
+    assert!(Dispatch::start(&dom, &mut shown, window, None, Some(Target::Node(d))).is_ok());
+    assert!(shown.target == Some(Target::Node(d)) && shown.composed_path() == [window]);
+    let mut raw = Event::new(s(b"x"), false, false, false, 0.0);
+    raw.initialized = false;
+    assert!(Dispatch::start(&dom, &mut raw, window, None, None).err() == Some(Exception::InvalidState));
+}
+
+#[test]
+#[partial]
+fn section_2_9_stopping_and_the_phases() {
+    let mut dom = Dom::new();
+    let d = html_document(&mut dom);
+    let b = body(&dom, d);
+    let x = element(&mut dom, d, b"p");
+    put(&mut dom, x, b);
+    let kind = s(b"go");
+    for (target, callback, capture) in [(b, 1, true), (b, 2, true), (x, 3, false), (b, 4, false)] {
+        assert!(dom.add_event_listener(Target::Node(target), kind.clone(), callback, capture, None, false, None).is_ok());
+    }
+    // stopPropagation() lets the other listeners of the same target run; stopImmediatePropagation() does not.
+    for (immediate, wanted) in [(false, vec![1, 2]), (true, vec![1])] {
+        let mut event = Event::new(kind.clone(), true, true, false, 0.0);
+        let mut dispatch = Dispatch::start(&dom, &mut event, Target::Node(x), None, None).ok().unwrap();
+        let mut calls: Vec<u64> = Vec::new();
+        for _ in 0..10 {
+            let Some(listener) = dispatch.next(&mut dom, &mut event) else { break };
+            calls.push(listener.callback);
+            event.stop_propagation = true;
+            event.stop_immediate_propagation = immediate;
+        }
+        assert!(calls == wanted);
+    }
+    // An event that cannot be canceled is not.
+    let mut event = Event::new(kind.clone(), true, false, false, 0.0);
+    event.set_canceled();
+    assert!(!event.canceled);
+    // initEvent() does nothing to an event while it is dispatched, and starts it afresh otherwise.
+    event.is_trusted = true;
+    let mut dispatch = Dispatch::start(&dom, &mut event, Target::Node(x), None, None).ok().unwrap();
+    event.init(s(b"other"), false, true);
+    assert!(event.event_type == kind);
+    while dispatch.next(&mut dom, &mut event).is_some() {}
+    event.init(s(b"other"), false, true);
+    assert!(event.event_type == s(b"other") && !event.bubbles && event.cancelable && !event.is_trusted && event.target.is_none());
+    // An untrusted event is not tried by a legacy type.
+    assert!(dom.add_event_listener(Target::Node(x), s(b"webkitTransitionEnd"), 5, false, None, false, None).is_ok());
+    for (trusted, heard) in [(false, false), (true, true)] {
+        let mut event = Event::new(s(b"transitionend"), true, false, false, 0.0);
+        event.is_trusted = trusted;
+        let mut dispatch = Dispatch::start(&dom, &mut event, Target::Node(x), None, None).ok().unwrap();
+        assert!(dispatch.next(&mut dom, &mut event).is_some() == heard);
+    }
+}
+
+#[test]
+#[partial]
+fn section_4_2_3_what_a_document_may_hold() {
+    let mut dom = Dom::new();
+    let d = html_document(&mut dom);
+    let doctype = dom.doctype(d).ok().unwrap().unwrap();
+    let html = dom.document_element(d).ok().unwrap().unwrap();
+    let refused = Some(Exception::HierarchyRequest);
+    let comment = dom.create_comment(d, s(b"c")).ok().unwrap();
+    assert!(dom.pre_insert(comment, d, Some(doctype)).is_ok());
+    let second = dom.create_doctype(d, s(b"x"), s(b""), s(b"")).ok().unwrap();
+    let other = element(&mut dom, d, b"p");
+    assert!(dom.pre_insert(second, d, Some(html)).err() == refused);
+    assert!(dom.pre_insert(other, d, None).err() == refused);
+    // In place of the element another may come, but in place of the doctype no element, nor a doctype for the element.
+    assert!(dom.replace(doctype, other, d).err() == refused);
+    assert!(dom.replace(html, second, d).err() == refused);
+    assert!(dom.replace(html, other, d) == Ok(html));
+    assert!(children(&dom, d) == [comment, doctype, other]);
+    assert!(dom.replace(doctype, second, d) == Ok(doctype));
+    // No element goes before a doctype, and no doctype after an element.
+    let fresh = dom.create_document(false, b"application/xml").ok().unwrap();
+    let only = dom.create_doctype(fresh, s(b"x"), s(b""), s(b"")).ok().unwrap();
+    let first = dom.create_comment(fresh, s(b"c")).ok().unwrap();
+    let root = element(&mut dom, fresh, b"r");
+    put(&mut dom, first, fresh);
+    put(&mut dom, only, fresh);
+    assert!(dom.pre_insert(root, fresh, Some(first)).err() == refused);
+    assert!(dom.pre_insert(root, fresh, Some(only)).err() == refused);
+    assert!(dom.pre_remove(only, fresh).is_ok());
+    put(&mut dom, root, fresh);
+    let last = dom.create_comment(fresh, s(b"z")).ok().unwrap();
+    put(&mut dom, last, fresh);
+    assert!(dom.pre_insert(only, fresh, Some(last)).err() == refused);
+    assert!(dom.pre_insert(only, fresh, Some(root)).is_ok());
+    // A fragment with text goes into no document, and one with comments alone does.
+    let f = dom.create_fragment(fresh).ok().unwrap();
+    let t = text(&mut dom, fresh, b"t");
+    put(&mut dom, t, f);
+    assert!(dom.append_child(f, fresh).err() == refused);
+    let note = dom.create_comment(fresh, s(b"n")).ok().unwrap();
+    assert!(dom.replace_children(f, vec![NodeOrString::Node(note)]).is_ok());
+    assert!(dom.append_child(f, fresh).is_ok() && dom.parent(note) == Ok(Some(fresh)));
+    // replaceChildren() counts none of the children that go.
+    let new_root = element(&mut dom, fresh, b"n");
+    assert!(dom.replace_children(fresh, vec![NodeOrString::Node(new_root)]).is_ok());
+    assert!(children(&dom, fresh) == [new_root]);
+}
+
+#[test]
+#[partial]
+fn section_4_2_3_an_insertion_tells_its_steps_in_order() {
+    let mut dom = Dom::new();
+    let d = html_document(&mut dom);
+    let b = body(&dom, d);
+    let first = element(&mut dom, d, b"i");
+    let last = element(&mut dom, d, b"b");
+    put(&mut dom, first, b);
+    put(&mut dom, last, b);
+    let f = dom.create_fragment(d).ok().unwrap();
+    let x = element(&mut dom, d, b"p");
+    let inner = element(&mut dom, d, b"u");
+    let t = text(&mut dom, d, b"t");
+    put(&mut dom, inner, x);
+    put(&mut dom, x, f);
+    put(&mut dom, t, f);
+    let of_body = watch(&mut dom, b);
+    let of_fragment = watch(&mut dom, f);
+    let _ = dom.take_effects();
+    assert!(dom.pre_insert(f, b, Some(last)) == Ok(f));
+    assert!(children(&dom, b) == [first, x, t, last] && children(&dom, f).len() == 0);
+    assert!(dom.take_effects() == [
+        Effect::Removed { node: x, old_ancestor: f, subtree: x }, Effect::Removed { node: inner, old_ancestor: f, subtree: x }, Effect::ChildrenChanged(f),
+        Effect::Removed { node: t, old_ancestor: f, subtree: t }, Effect::ChildrenChanged(f),
+        Effect::Inserted(x), Effect::Inserted(inner), Effect::Inserted(t), Effect::ChildrenChanged(b),
+        Effect::Connected(x), Effect::Connected(inner), Effect::Connected(t),
+    ]);
+    // The fragment's record comes though its children go without one each.
+    let records = dom.take_records(of_fragment).ok().unwrap();
+    assert!(records.len() == 1 && is_list_record(&records[0], f, &[], &[x, t], None, None));
+    let records = dom.take_records(of_body).ok().unwrap();
+    assert!(records.len() == 1 && is_list_record(&records[0], b, &[x, t], &[], Some(first), Some(last)));
+    // Nothing is connected in a tree without a document, and an empty fragment does nothing.
+    let loose = element(&mut dom, d, b"p");
+    let below = element(&mut dom, d, b"p");
+    put(&mut dom, below, loose);
+    assert!(dom.take_effects() == [Effect::Inserted(below), Effect::ChildrenChanged(loose)]);
+    put(&mut dom, f, b);
+    assert!(dom.take_effects().len() == 0 && dom.take_records(of_body).ok().unwrap().len() == 0);
+}
+
+#[test]
+#[partial]
+fn section_4_2_3_removing_and_replacing_leave_their_records() {
+    let mut dom = Dom::new();
+    let d = html_document(&mut dom);
+    let b = body(&dom, d);
+    let a = element(&mut dom, d, b"a");
+    let c = element(&mut dom, d, b"c");
+    let e = element(&mut dom, d, b"e");
+    for n in [a, c, e] {
+        put(&mut dom, n, b);
+    }
+    let observer = watch(&mut dom, b);
+    // Replaced by its next sibling, which leaves first.
+    assert!(dom.replace(c, e, b) == Ok(c));
+    assert!(children(&dom, b) == [a, e]);
+    let records = dom.take_records(observer).ok().unwrap();
+    assert!(records.len() == 2 && is_list_record(&records[0], b, &[], &[e], Some(c), None) && is_list_record(&records[1], b, &[e], &[c], Some(a), None));
+    // Replaced by itself.
+    assert!(dom.replace(a, a, b) == Ok(a) && children(&dom, b) == [a, e]);
+    let records = dom.take_records(observer).ok().unwrap();
+    assert!(records.len() == 2 && is_list_record(&records[0], b, &[], &[a], None, Some(e)) && is_list_record(&records[1], b, &[a], &[], None, Some(e)));
+    // Inserted before itself, a node stays.
+    assert!(dom.pre_insert(a, b, Some(a)) == Ok(a) && children(&dom, b) == [a, e]);
+    let _ = dom.take_records(observer);
+    assert!(dom.pre_remove(a, b).is_ok());
+    let records = dom.take_records(observer).ok().unwrap();
+    assert!(records.len() == 1 && is_list_record(&records[0], b, &[], &[a], None, Some(e)));
+    // "Replace all" has one record for all.
+    put(&mut dom, a, b);
+    let _ = dom.take_records(observer);
+    assert!(dom.replace_all(Some(c), b).is_ok());
+    let records = dom.take_records(observer).ok().unwrap();
+    assert!(records.len() == 1 && is_list_record(&records[0], b, &[c], &[e, a], None, None));
+    let _ = dom.take_effects();
+    assert!(dom.replace_all(None, b).is_ok() && dom.replace_all(None, b).is_ok());
+    assert!(dom.take_records(observer).ok().unwrap().len() == 1);
+    assert!(dom.take_effects() == [Effect::Removed { node: c, old_ancestor: b, subtree: c }, Effect::ChildrenChanged(b)]);
+}
+
+#[test]
+#[partial]
+fn section_4_2_3_a_move_neither_removes_nor_inserts() {
+    let mut dom = Dom::new();
+    let d = html_document(&mut dom);
+    let b = body(&dom, d);
+    let a = element(&mut dom, d, b"a");
+    let c = element(&mut dom, d, b"c");
+    let inner = element(&mut dom, d, b"i");
+    put(&mut dom, a, b);
+    put(&mut dom, c, b);
+    put(&mut dom, inner, a);
+    let observer = watch(&mut dom, b);
+    let _ = dom.take_effects();
+    assert!(dom.move_before(c, a, None).is_ok());
+    assert!(children(&dom, b) == [c] && children(&dom, c) == [a]);
+    assert!(dom.take_effects() == [Effect::Moved { node: a, old_ancestor: b, subtree: a }, Effect::Moved { node: inner, old_ancestor: b, subtree: a }]);
+    let records = dom.take_records(observer).ok().unwrap();
+    assert!(records.len() == 2 && is_list_record(&records[0], b, &[], &[a], None, Some(c)) && is_list_record(&records[1], c, &[a], &[], None, None));
+    // Before itself it stays where it is.
+    let e = element(&mut dom, d, b"e");
+    put(&mut dom, e, c);
+    assert!(dom.move_before(c, e, Some(e)).is_ok() && children(&dom, c) == [a, e]);
+    assert!(dom.move_before(c, e, Some(a)).is_ok() && children(&dom, c) == [e, a]);
+    let refused = Err(Exception::HierarchyRequest);
+    let loose = element(&mut dom, d, b"p");
+    let doctype = dom.doctype(d).ok().unwrap().unwrap();
+    let html = dom.document_element(d).ok().unwrap().unwrap();
+    assert!(dom.move_before(b, loose, None) == refused && dom.move_before(inner, a, None) == refused);
+    let elsewhere = element(&mut dom, d, b"p");
+    put(&mut dom, elsewhere, loose);
+    assert!(dom.move_before(b, elsewhere, None) == refused && dom.parent(elsewhere) == Ok(Some(loose)));
+    assert!(dom.move_before(b, doctype, None) == refused && dom.move_before(d, a, None) == refused);
+    assert!(dom.move_before(b, a, Some(html)) == Err(Exception::NotFound));
+    let t = text(&mut dom, d, b"t");
+    put(&mut dom, t, b);
+    assert!(dom.move_before(d, t, None) == refused);
+}
+
+#[test]
+#[partial]
+fn section_4_2_6_and_4_2_8_the_methods_of_parents_and_children() {
+    let mut dom = Dom::new();
+    let d = html_document(&mut dom);
+    let b = body(&dom, d);
+    let made: Vec<NodeId> = [b"a", b"b", b"c", b"d"].iter().map(|tag| element(&mut dom, d, *tag)).collect();
+    let (w, x, y, z) = (at(&made, 0), at(&made, 1), at(&made, 2), at(&made, 3));
+    assert!(dom.append(b, vec![NodeOrString::Node(x), NodeOrString::Node(y)]).is_ok());
+    assert!(dom.prepend(b, vec![NodeOrString::Node(w)]).is_ok() && children(&dom, b) == [w, x, y]);
+    // The siblings that are among the nodes are passed over for the place.
+    assert!(dom.before(y, vec![NodeOrString::Node(x), NodeOrString::Node(z)]).is_ok() && children(&dom, b) == [w, x, z, y]);
+    assert!(dom.after(w, vec![NodeOrString::Node(z), NodeOrString::Node(x)]).is_ok() && children(&dom, b) == [w, z, x, y]);
+    assert!(dom.after(w, vec![NodeOrString::Node(w)]).is_ok() && children(&dom, b) == [w, z, x, y]);
+    // A node may be among those that take its place.
+    assert!(dom.replace_with(z, vec![NodeOrString::Node(x), NodeOrString::Node(z)]).is_ok() && children(&dom, b) == [w, x, z, y]);
+    assert!(dom.replace_children(b, vec![NodeOrString::Node(y), NodeOrString::Node(w)]).is_ok() && children(&dom, b) == [y, w]);
+    // Without a parent, those of a child do nothing.
+    assert!(dom.before(x, vec![NodeOrString::Node(w)]).is_ok() && dom.after(x, vec![NodeOrString::Node(w)]).is_ok());
+    assert!(dom.replace_with(x, vec![NodeOrString::Node(w)]).is_ok() && dom.remove_self(x).is_ok() && children(&dom, b) == [y, w]);
+    // "Insert adjacent", in any case.
+    let place = |dom: &mut Dom, position: &[u8], node: NodeId| dom.insert_adjacent(y, &s(position), node);
+    assert!(place(&mut dom, b"beforeBegin", x) == Ok(Some(x)) && place(&mut dom, b"AFTEREND", z) == Ok(Some(z)));
+    assert!(children(&dom, b) == [x, y, z, w]);
+    assert!(place(&mut dom, b"beforeend", w) == Ok(Some(w)) && place(&mut dom, b"afterbegin", z) == Ok(Some(z)));
+    assert!(children(&dom, y) == [z, w] && children(&dom, b) == [x, y]);
+    let loose = element(&mut dom, d, b"p");
+    assert!(dom.insert_adjacent(loose, &s(b"afterend"), x) == Ok(None) && dom.parent(x) == Ok(Some(b)));
+    // Element children alone.
+    assert!(dom.insert_adjacent_text(y, &s(b"beforebegin"), s(b"t")).is_ok());
+    assert!(dom.element_children(b) == Ok(vec![x, y]) && dom.first_element_child(b) == Ok(Some(x)) && dom.last_element_child(b) == Ok(Some(y)));
+    assert!(dom.next_element_sibling(x) == Ok(Some(y)) && dom.previous_element_sibling(y) == Ok(Some(x)) && dom.next_element_sibling(y) == Ok(None));
+}
+
+#[test]
+#[partial]
+fn section_4_2_10_lists_of_elements() {
+    let mut dom = Dom::new();
+    let d = html_document(&mut dom);
+    let b = body(&dom, d);
+    let x = element(&mut dom, d, b"p");
+    let svg = dom.create_element_ns(d, Some(&s(name::SVG_NS)), &s(b"Foo")).ok().unwrap();
+    let y = element(&mut dom, d, b"p");
+    put(&mut dom, x, b);
+    put(&mut dom, svg, x);
+    put(&mut dom, y, b);
+    // In an HTML document HTML's elements are found by the lowered name, others by the name as it is.
+    assert!(dom.elements_by_tag_name(d, &s(b"P")) == Ok(vec![x, y]) && dom.elements_by_tag_name(d, &s(b"Foo")) == Ok(vec![svg]));
+    assert!(dom.elements_by_tag_name(d, &s(b"foo")) == Ok(vec![]) && dom.elements_by_tag_name(b, &s(b"*")) == Ok(vec![x, svg, y]));
+    assert!(dom.elements_by_tag_name_ns(d, Some(&s(name::SVG_NS)), &s(b"*")) == Ok(vec![svg]));
+    assert!(dom.elements_by_tag_name_ns(b, Some(&s(b"*")), &s(b"p")) == Ok(vec![x, y]) && dom.elements_by_tag_name_ns(d, None, &s(b"p")) == Ok(vec![]));
+    assert!(dom.set_attribute(x, &s(b"class"), s(b" one  Two ")).is_ok() && dom.set_attribute(y, &s(b"class"), s(b"one")).is_ok());
+    assert!(dom.elements_by_class_name(d, &s(b"Two one")) == Ok(vec![x]) && dom.elements_by_class_name(d, &s(b"two")) == Ok(vec![]));
+    assert!(dom.elements_by_class_name(d, &s(b" ")) == Ok(vec![]));
+    assert!(dom.set_mode(d, Mode::Quirks).is_ok() && dom.elements_by_class_name(d, &s(b"two")) == Ok(vec![x]));
+}
+
+#[test]
+#[partial]
+fn section_4_2_4_the_first_element_with_an_id() {
+    let mut dom = Dom::new();
+    let d = html_document(&mut dom);
+    let b = body(&dom, d);
+    let later = element(&mut dom, d, b"p");
+    let first = element(&mut dom, d, b"p");
+    let id = s(b"n");
+    assert!(dom.set_attribute(later, &s(b"id"), id.clone()).is_ok() && dom.set_attribute(first, &s(b"id"), id.clone()).is_ok());
+    assert!(dom.get_element_by_id(d, &id) == Ok(None));
+    put(&mut dom, later, b);
+    assert!(dom.get_element_by_id(d, &id) == Ok(Some(later)));
+    assert!(dom.pre_insert(first, b, Some(later)).is_ok() && dom.get_element_by_id(d, &id) == Ok(Some(first)));
+    assert!(dom.get_element_by_id(first, &id) == Ok(None));
+    assert!(dom.remove_attribute(first, &s(b"id")).is_ok() && dom.get_element_by_id(d, &id) == Ok(Some(later)));
+    // The value of its `name` keeps no element under its former id, nor the other way.
+    assert!(dom.set_attribute(later, &s(b"name"), id.clone()).is_ok() && dom.set_attribute(later, &s(b"id"), s(b"m")).is_ok());
+    assert!(dom.get_element_by_id(d, &id) == Ok(None) && dom.get_element_by_id(d, &s(b"m")) == Ok(Some(later)));
+    assert!(dom.elements_named(d, &id, |_, _| Ok(true)) == Ok(vec![later]));
+    assert!(dom.pre_remove(later, b).is_ok() && dom.get_element_by_id(d, &s(b"m")) == Ok(None) && dom.get_element_by_id(d, &s(b"")) == Ok(None));
+}
+
+#[test]
+#[partial]
+fn section_4_3_observers_get_what_they_asked_for() {
+    let mut dom = Dom::new();
+    let d = html_document(&mut dom);
+    let b = body(&dom, d);
+    let x = element(&mut dom, d, b"p");
+    put(&mut dom, x, b);
+    // Children of the target alone, and no attributes.
+    let narrow = dom.create_observer();
+    assert!(dom.observe(narrow, b, ONLY_CHILDREN).ok().unwrap().is_ok());
+    // One attribute, of no namespace, without its old value.
+    let filtered = dom.create_observer();
+    let of_title = Init { child_list: false, subtree: true, attribute_filter: Some(vec![s(b"title")]), ..ONLY_CHILDREN };
+    assert!(dom.observe(filtered, b, of_title).ok().unwrap().is_ok());
+    let t = text(&mut dom, d, b"t");
+    put(&mut dom, t, x);
+    assert!(dom.set_attribute(x, &s(b"title"), s(b"1")).is_ok() && dom.set_attribute(x, &s(b"lang"), s(b"1")).is_ok());
+    assert!(dom.set_attribute_ns(x, Some(&s(b"urn:x")), &s(b"title"), s(b"1")).is_ok());
+    assert!(!dom.has_records(narrow) && dom.has_records(filtered) && dom.has_queued_records());
+    let records = dom.take_records(filtered).ok().unwrap();
+    assert!(records.len() == 1 && records[0].attribute_name == Some(s(b"title")) && records[0].old_value.is_none() && records[0].attribute_namespace.is_none());
+    // Observing again replaces the options.
+    assert!(dom.observe(filtered, b, ONLY_CHILDREN).ok().unwrap().is_ok());
+    assert!(dom.set_attribute(x, &s(b"title"), s(b"2")).is_ok() && !dom.has_records(filtered));
+    assert!(dom.observed() == [(b, narrow), (b, filtered)]);
+    // Both hear of it, are told of it once, and are called in the order they were made in.
+    assert!(dom.take_microtask_request() && !dom.take_microtask_request());
+    assert!(dom.begin_notify() == [filtered]);
+    assert!(dom.pre_remove(x, b).is_ok() && dom.take_microtask_request());
+    put(&mut dom, x, b);
+    assert!(!dom.take_microtask_request());
+    assert!(dom.queued_nodes().len() == 8);
+    assert!(dom.begin_notify() == [narrow, filtered] && dom.take_records(narrow).ok().unwrap().len() == 2);
+    // disconnect() drops the records too.
+    assert!(dom.disconnect(filtered).is_ok() && !dom.has_records(filtered));
+    assert!(dom.pre_remove(x, b).is_ok() && !dom.has_records(filtered) && dom.has_records(narrow));
+    assert!(dom.take_records(1_000).err() == Some(Exception::Stale) && dom.disconnect(1_000) == Err(Exception::Stale));
+    assert!(dom.observe(1_000, b, ONLY_CHILDREN).err() == Some(Exception::Stale));
+}
+
+#[test]
+#[partial]
+fn section_4_3_1_options_that_ask_for_nothing_are_refused() {
+    let mut dom = Dom::new();
+    let d = html_document(&mut dom);
+    let o = dom.create_observer();
+    let nothing = Init { child_list: false, ..ONLY_CHILDREN };
+    let refused = [
+        nothing.clone(),
+        Init { attributes: Some(false), attribute_old_value: Some(true), ..ONLY_CHILDREN },
+        Init { attributes: Some(false), attribute_filter: Some(vec![]), ..ONLY_CHILDREN },
+        Init { character_data: Some(false), character_data_old_value: Some(true), ..ONLY_CHILDREN },
+        Init { subtree: true, ..nothing.clone() },
+    ];
+    for init in refused {
+        assert!(dom.observe(o, d, init) == Ok(Err(TypeError)));
+    }
+    assert!(dom.observed().len() == 0);
+    let taken = [
+        Init { attribute_old_value: Some(false), ..nothing.clone() },
+        Init { attribute_filter: Some(vec![]), ..nothing.clone() },
+        Init { character_data_old_value: Some(true), ..nothing.clone() },
+        Init { character_data: Some(true), character_data_old_value: Some(false), ..nothing },
+    ];
+    for init in taken {
+        assert!(dom.observe(o, d, init) == Ok(Ok(())));
+    }
+}
+
+#[test]
+#[partial]
+fn section_4_4_cloning_keeps_what_each_kind_has() {
+    let mut dom = Dom::new();
+    let d = html_document(&mut dom);
+    let other = dom.create_document(false, b"application/xml").ok().unwrap();
+    let template = element(&mut dom, d, b"template");
+    let contents = dom.element(template).ok().unwrap().template_contents.unwrap();
+    let inner = element(&mut dom, d, b"template");
+    let deep = dom.element(inner).ok().unwrap().template_contents.unwrap();
+    let t = text(&mut dom, d, b"t");
+    put(&mut dom, inner, contents);
+    put(&mut dom, t, deep);
+    // The contents of templates come along with the subtree, and not without it.
+    let copy = dom.clone_node(template, None, true).ok().unwrap();
+    let copied = dom.element(copy).ok().unwrap().template_contents.unwrap();
+    assert!(copied != contents && dom.holder(copied) == Ok(copy));
+    let copied_inner = at(&children(&dom, copied), 0);
+    let copied_deep = dom.element(copied_inner).ok().unwrap().template_contents.unwrap();
+    assert!(dom.text_content(copied_deep) == Ok(Some(s(b"t"))) && children(&dom, deep) == [t]);
+    let bare = dom.clone_node(template, None, false).ok().unwrap();
+    assert!(children(&dom, dom.element(bare).ok().unwrap().template_contents.unwrap()).len() == 0);
+    // Into another document.
+    let moved = dom.import_node(other, template, true).ok().unwrap();
+    assert!(dom.node_document(moved) == Ok(other) && dom.node_document(template) == Ok(d));
+    assert!(dom.import_node(other, d, true) == Err(Exception::NotSupported));
+    // A script that has started has started in its clone; no parser made that one.
+    let script = element(&mut dom, d, b"script");
+    let state = ScriptState { already_started: true, parser_inserted: true, force_async: false };
+    assert!(dom.set_script_state(script, state).is_ok() && dom.set_nonce(script, s(b"n")).is_ok());
+    let copy = dom.clone_node(script, None, false).ok().unwrap();
+    assert!(dom.element(copy).ok().unwrap().script == ScriptState { already_started: true, parser_inserted: false, force_async: true });
+    assert!(dom.nonce(copy) == Ok(Some(s(b"n"))));
+    // Every other kind.
+    let attr = dom.create_attribute_ns(d, Some(&s(b"urn:x")), &s(b"p:q")).ok().unwrap();
+    assert!(dom.set_attr_value(attr, s(b"v")).is_ok());
+    let kinds = [
+        attr,
+        dom.create_comment(d, s(b"c")).ok().unwrap(),
+        dom.create_cdata(other, s(b"c")).ok().unwrap(),
+        dom.create_doctype(d, s(b"n"), s(b"p"), s(b"s")).ok().unwrap(),
+        dom.create_processing_instruction(d, s(b"t"), s(b"a='1'")).ok().unwrap(),
+        text(&mut dom, d, b"t"),
+    ];
+    for node in kinds {
+        let copy = dom.clone_node(node, None, true).ok().unwrap();
+        assert!(copy != node && dom.is_equal_node(copy, node) == Ok(true) && dom.node_document(copy) == dom.node_document(node));
+    }
+    // A document's clone is a document of its own, and its nodes are that one's.
+    assert!(dom.set_mode(d, Mode::LimitedQuirks).is_ok());
+    let _ = dom.take_effects();
+    let whole = dom.clone_node(d, None, true).ok().unwrap();
+    assert!(!dom.take_effects().iter().any(|it| matches!(it, Effect::Adopted { .. })));
+    let data = dom.document_data(whole).ok().unwrap();
+    assert!(data.html && data.mode == Mode::LimitedQuirks && data.content_type == b"text/html");
+    assert!(dom.is_equal_node(whole, d) == Ok(true) && dom.node_document(body(&dom, whole)) == Ok(whole) && dom.node_document(whole) == Ok(whole));
+}
+
+#[test]
+#[partial]
+fn section_4_4_nodes_are_equal_by_all_they_have() {
+    let mut dom = Dom::new();
+    let d = html_document(&mut dom);
+    let ns = s(b"urn:x");
+    let e = dom.create_element_ns(d, Some(&ns), &s(b"p:q")).ok().unwrap();
+    assert!(dom.set_attribute(e, &s(b"a"), s(b"1")).is_ok() && dom.set_attribute(e, &s(b"b"), s(b"2")).is_ok());
+    // The order of attributes does not count, nor their prefix.
+    let same = dom.create_element_ns(d, Some(&ns), &s(b"p:q")).ok().unwrap();
+    assert!(dom.set_attribute(same, &s(b"b"), s(b"2")).is_ok() && dom.set_attribute(same, &s(b"a"), s(b"1")).is_ok());
+    assert!(dom.is_equal_node(e, same) == Ok(true));
+    for (namespace, qualified, value) in [(&b"urn:y"[..], &b"p:q"[..], &b"1"[..]), (b"urn:x", b"r:q", b"1"), (b"urn:x", b"p:r", b"1"), (b"urn:x", b"p:q", b"3")] {
+        let other = dom.create_element_ns(d, Some(&s(namespace)), &s(qualified)).ok().unwrap();
+        assert!(dom.set_attribute(other, &s(b"a"), s(value)).is_ok() && dom.set_attribute(other, &s(b"b"), s(b"2")).is_ok());
+        assert!(dom.is_equal_node(e, other) == Ok(false));
+    }
+    let doctype = dom.create_doctype(d, s(b"n"), s(b"p"), s(b"s")).ok().unwrap();
+    for (name, public, system) in [(b"x", b"p", b"s"), (b"n", b"x", b"s"), (b"n", b"p", b"x")] {
+        let other = dom.create_doctype(d, s(name), s(public), s(system)).ok().unwrap();
+        assert!(dom.is_equal_node(doctype, other) == Ok(false));
+    }
+    let comment = dom.create_comment(d, s(b"t")).ok().unwrap();
+    let t = text(&mut dom, d, b"t");
+    assert!(dom.is_equal_node(comment, t) == Ok(false));
+    // And by their children, in order.
+    let (one, two) = (text(&mut dom, d, b"1"), text(&mut dom, d, b"2"));
+    let (three, four) = (text(&mut dom, d, b"1"), text(&mut dom, d, b"2"));
+    put(&mut dom, one, e);
+    put(&mut dom, two, e);
+    put(&mut dom, three, same);
+    assert!(dom.is_equal_node(e, same) == Ok(false) && dom.is_equal_node(same, e) == Ok(false));
+    put(&mut dom, four, same);
+    assert!(dom.is_equal_node(e, same) == Ok(true));
+    put(&mut dom, three, same);
+    assert!(dom.is_equal_node(e, same) == Ok(false));
+}
+
+#[test]
+#[partial]
+fn section_4_4_positions_text_and_normalizing() {
+    use crate::query::*;
+    let mut dom = Dom::new();
+    let d = html_document(&mut dom);
+    let b = body(&dom, d);
+    let x = element(&mut dom, d, b"p");
+    let y = element(&mut dom, d, b"p");
+    let inner = element(&mut dom, d, b"i");
+    put(&mut dom, x, b);
+    put(&mut dom, y, b);
+    put(&mut dom, inner, x);
+    assert!(dom.compare_document_position(inner, y) == Ok(DOCUMENT_POSITION_FOLLOWING) && dom.compare_document_position(y, inner) == Ok(DOCUMENT_POSITION_PRECEDING));
+    assert!(dom.compare_document_position(x, x) == Ok(0));
+    // Attributes come after their element and in its order.
+    assert!(dom.set_attribute(x, &s(b"a"), s(b"")).is_ok() && dom.set_attribute(x, &s(b"b"), s(b"")).is_ok());
+    let a1 = dom.get_attribute_node(x, &s(b"a")).ok().unwrap().unwrap();
+    let a2 = dom.get_attribute_node(x, &s(b"b")).ok().unwrap().unwrap();
+    assert!(dom.compare_document_position(a1, a2) == Ok(DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC | DOCUMENT_POSITION_FOLLOWING));
+    assert!(dom.compare_document_position(a2, a1) == Ok(DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC | DOCUMENT_POSITION_PRECEDING));
+    assert!(dom.compare_document_position(x, a1) == Ok(DOCUMENT_POSITION_CONTAINED_BY | DOCUMENT_POSITION_FOLLOWING));
+    assert!(dom.compare_document_position(a1, x) == Ok(DOCUMENT_POSITION_CONTAINS | DOCUMENT_POSITION_PRECEDING));
+    assert!(dom.contains(x, Some(inner)) == Ok(true) && dom.contains(x, Some(x)) == Ok(true) && dom.contains(x, Some(y)) == Ok(false) && dom.contains(x, None) == Ok(false));
+    // normalize(): over the whole subtree, and never across another node.
+    let made: Vec<NodeId> = [b"1", b"2", b"3"].iter().map(|data| text(&mut dom, d, *data)).collect();
+    let (t1, t2, t3) = (at(&made, 0), at(&made, 1), at(&made, 2));
+    let empty = text(&mut dom, d, b"");
+    let comment = dom.create_comment(d, s(b"c")).ok().unwrap();
+    for n in [empty, t1, t2, comment, t3] {
+        put(&mut dom, n, inner);
+    }
+    let observer = watch(&mut dom, b);
+    assert!(dom.normalize(b).is_ok() && children(&dom, inner) == [t1, comment, t3]);
+    assert!(dom.node(t1).ok().unwrap().data() == Some(&s(b"12")));
+    let kinds: Vec<RecordKind> = dom.take_records(observer).ok().unwrap().iter().map(|r| r.kind).collect();
+    assert!(kinds == [RecordKind::ChildList, RecordKind::CharacterData, RecordKind::ChildList]);
+    // textContent leaves out comments, and setting it to nothing leaves no child.
+    assert!(dom.text_content(x) == Ok(Some(s(b"123"))) && dom.child_text_content(x) == Ok(s(b"")) && dom.text_content(comment) == Ok(Some(s(b"c"))));
+    assert!(dom.set_text_content(x, &s(b"")).is_ok() && children(&dom, x).len() == 0);
+    assert!(dom.set_text_content(d, &s(b"z")).is_ok() && children(&dom, d).len() == 2);
+}
+
+#[test]
+#[partial]
+fn section_4_4_namespaces_are_looked_up_from_a_node_outward() {
+    let mut dom = Dom::new();
+    let d = dom.create_document(false, b"application/xml").ok().unwrap();
+    let (one, two, xmlns) = (s(b"urn:1"), s(b"urn:2"), s(name::XMLNS_NS));
+    let outer = dom.create_element_ns(d, Some(&one), &s(b"p:a")).ok().unwrap();
+    let inner = dom.create_element_ns(d, None, &s(b"b")).ok().unwrap();
+    let t = text(&mut dom, d, b"t");
+    put(&mut dom, outer, d);
+    put(&mut dom, inner, outer);
+    put(&mut dom, t, inner);
+    assert!(dom.set_attribute_ns(outer, Some(&xmlns), &s(b"xmlns:q"), two.clone()).is_ok());
+    assert!(dom.set_attribute_ns(outer, Some(&xmlns), &s(b"xmlns"), two.clone()).is_ok());
+    for node in [t, inner, outer, d] {
+        assert!(dom.lookup_namespace_uri(node, Some(&s(b"p"))) == Ok(Some(one.clone())) && dom.lookup_namespace_uri(node, Some(&s(b"q"))) == Ok(Some(two.clone())));
+        assert!(dom.lookup_prefix(node, Some(&one)) == Ok(Some(s(b"p"))) && dom.lookup_prefix(node, Some(&two)) == Ok(Some(s(b"q"))));
+        assert!(dom.lookup_namespace_uri(node, Some(&s(b"xml"))) == Ok(Some(s(name::XML_NS))));
+        assert!(dom.is_default_namespace(node, Some(&two)) == Ok(true) && dom.is_default_namespace(node, Some(&one)) == Ok(false));
+    }
+    assert!(dom.lookup_namespace_uri(t, Some(&s(b"z"))) == Ok(None) && dom.lookup_prefix(t, None) == Ok(None) && dom.lookup_prefix(t, Some(&s(b""))) == Ok(None));
+    // An empty declaration takes the default away.
+    assert!(dom.set_attribute_ns(inner, Some(&xmlns), &s(b"xmlns"), s(b"")).is_ok() && dom.is_default_namespace(t, None) == Ok(true));
+    let f = dom.create_fragment(d).ok().unwrap();
+    assert!(dom.lookup_namespace_uri(f, Some(&s(b"xml"))) == Ok(None));
+}
+
+#[test]
+#[partial]
+fn section_4_5_what_a_document_makes() {
+    let mut dom = Dom::new();
+    let html = html_document(&mut dom);
+    let xhtml = dom.create_document(false, b"application/xhtml+xml").ok().unwrap();
+    let xml = dom.create_document(false, b"application/xml").ok().unwrap();
+    for (document, local, namespace) in [(html, b"ab", Namespace::Html), (xhtml, b"aB", Namespace::Html), (xml, b"aB", Namespace::None)] {
+        let e = dom.create_element_checked(document, &s(b"aB")).ok().unwrap();
+        let made = dom.element(e).ok().unwrap();
+        assert!(made.local == s(local) && made.namespace == namespace);
+    }
+    let lowered = dom.create_attribute(html, &s(b"aB")).ok().unwrap();
+    let kept = dom.create_attribute(xml, &s(b"aB")).ok().unwrap();
+    assert!(dom.attr_fields(lowered).ok().unwrap().local == s(b"ab") && dom.attr_fields(kept).ok().unwrap().local == s(b"aB"));
+    assert!(dom.create_attribute(html, &s(b"a=b")) == Err(Exception::InvalidCharacter));
+    assert!(dom.create_cdata(html, s(b"x")) == Err(Exception::NotSupported) && dom.create_cdata(xml, s(b"a]]>b")) == Err(Exception::InvalidCharacter));
+    assert!(dom.create_cdata(xml, s(b"a]]b>")).is_ok());
+    assert!(dom.create_text(body(&dom, html), s(b"t")) == Err(Exception::InvalidState));
+    // createDocument(): its type is by its namespace, its children the doctype and the element.
+    let doctype = dom.create_doctype(html, s(b"n"), s(b""), s(b"")).ok().unwrap();
+    let svg = dom.create_xml_document(Some(&s(name::SVG_NS)), &s(b"p:svg"), Some(doctype)).ok().unwrap();
+    let data = dom.document_data(svg).ok().unwrap();
+    assert!(!data.html && data.content_type == b"image/svg+xml");
+    let root = dom.document_element(svg).ok().unwrap().unwrap();
+    assert!(children(&dom, svg) == [doctype, root] && dom.node_document(doctype) == Ok(svg));
+    assert!(dom.create_xml_document(None, &s(b""), Some(root)) == Err(Exception::InvalidState) && dom.parent(root) == Ok(Some(svg)));
+    let titled = dom.create_html_document(Some(&s(b"T"))).ok().unwrap();
+    assert!(dom.text_content(dom.document_element(titled).ok().unwrap().unwrap()) == Ok(Some(s(b"T"))));
+}
+
+#[test]
+#[partial]
+fn section_4_5_adopting_takes_all_that_belongs_to_a_node() {
+    let mut dom = Dom::new();
+    let from = html_document(&mut dom);
+    let to = html_document(&mut dom);
+    let b = body(&dom, from);
+    let x = element(&mut dom, from, b"p");
+    let template = element(&mut dom, from, b"template");
+    let contents = dom.element(template).ok().unwrap().template_contents.unwrap();
+    let held = element(&mut dom, from, b"i");
+    put(&mut dom, x, b);
+    put(&mut dom, template, x);
+    put(&mut dom, held, contents);
+    assert!(dom.set_attribute(template, &s(b"id"), s(b"v")).is_ok());
+    let attr = dom.get_attribute_node(template, &s(b"id")).ok().unwrap().unwrap();
+    let observer = watch(&mut dom, b);
+    let _ = dom.take_effects();
+    assert!(dom.adopt_node(x, to) == Ok(x));
+    assert!(dom.parent(x) == Ok(None) && children(&dom, b).len() == 0 && dom.take_records(observer).ok().unwrap().len() == 1);
+    for node in [x, template, attr] {
+        assert!(dom.node_document(node) == Ok(to));
+    }
+    // The contents go to the inert document of the new one.
+    let owner = dom.document_data(to).ok().unwrap().template_owner.unwrap();
+    assert!(dom.node_document(contents) == Ok(owner) && dom.node_document(held) == Ok(owner) && dom.document_data(owner).ok().unwrap().inert);
+    let adopted: Vec<NodeId> = dom.take_effects().iter().filter_map(|it| match it {
+        Effect::Adopted { node, .. } => Some(*node),
+        _ => None,
+    }).collect();
+    assert!(adopted == [x, template, contents, held]);
+    // Within its own document it only leaves its parent.
+    put(&mut dom, held, x);
+    let _ = dom.take_effects();
+    assert!(dom.adopt_node(held, to) == Ok(held) && dom.parent(held) == Ok(None));
+    assert!(dom.take_effects() == [Effect::Removed { node: held, old_ancestor: x, subtree: held }, Effect::ChildrenChanged(x)]);
+    assert!(dom.adopt_node(held, x) == Err(Exception::InvalidState));
+}
+
+#[test]
+#[partial]
+fn section_4_9_attributes_by_name_and_by_namespace() {
+    let mut dom = Dom::new();
+    let d = html_document(&mut dom);
+    let e = element(&mut dom, d, b"p");
+    let (ns, local) = (s(b"urn:x"), s(b"q"));
+    let _ = dom.take_effects();
+    assert!(dom.set_attribute_ns(e, Some(&ns), &s(b"p:q"), s(b"1")).is_ok() && dom.set_attribute_ns(e, Some(&ns), &s(b"r:q"), s(b"2")).is_ok());
+    // The second is the first with another value: its prefix stays.
+    assert!(dom.attribute_names(e) == Ok(vec![s(b"p:q")]) && dom.get_attribute(e, &s(b"P:Q")) == Ok(Some(s(b"2"))));
+    let namespace = Namespace::Other(ns.clone());
+    assert!(dom.take_effects() == [
+        Effect::AttributeChanged { element: e, local: local.clone(), namespace: namespace.clone(), old: None, new: Some(s(b"1")) },
+        Effect::AttributeChanged { element: e, local: local.clone(), namespace, old: Some(s(b"1")), new: Some(s(b"2")) },
+    ]);
+    assert!(dom.set_attribute(e, &local, s(b"3")).is_ok() && dom.get_attribute_ns(e, None, &local) == Ok(Some(s(b"3"))));
+    assert!(dom.get_attribute_ns(e, Some(&ns), &local) == Ok(Some(s(b"2"))) && dom.attribute_value(e, b"q") == Ok(Some(s(b"3"))));
+    assert!(dom.remove_attribute_ns(e, Some(&ns), &local).is_ok() && dom.attribute_names(e) == Ok(vec![local.clone()]));
+    assert!(dom.remove_attribute(e, &s(b"Q")).is_ok() && dom.attribute_names(e) == Ok(vec![]));
+    // toggleAttribute() with its force.
+    let toggled = |dom: &mut Dom, force: bool| dom.toggle_attribute(e, &local, Some(force));
+    assert!(toggled(&mut dom, false) == Ok(false) && dom.has_attribute(e, &local) == Ok(false));
+    assert!(toggled(&mut dom, true) == Ok(true) && toggled(&mut dom, true) == Ok(true) && dom.has_attribute(e, &local) == Ok(true));
+    assert!(toggled(&mut dom, false) == Ok(false) && dom.has_attribute(e, &local) == Ok(false));
+    // The names of an element that is not HTML's are taken as they are.
+    let svg = dom.create_element_ns(d, Some(&s(name::SVG_NS)), &s(b"svg")).ok().unwrap();
+    assert!(dom.set_attribute(svg, &s(b"viewBox"), s(b"0")).is_ok() && dom.get_attribute(svg, &s(b"viewbox")) == Ok(None));
+    // A parser's attribute is one that the element does not have, and brings no Attr of another.
+    let given = Attribute::new(Namespace::None, None, s(b"viewBox"), s(b"1"));
+    assert!(dom.append_attribute(svg, given) == Err(Exception::InvalidState) && dom.attribute_value(svg, b"viewBox") == Ok(Some(s(b"0"))));
+    let attr = dom.get_attribute_node(svg, &s(b"viewBox")).ok().unwrap().unwrap();
+    let taken = at_attribute(&dom, svg);
+    assert!(taken.node() == Some(attr) && dom.append_attribute(e, taken).is_ok() && at_attribute(&dom, e).node() == None);
+}
+
+#[partial]
+fn at_attribute(dom: &Dom, element: NodeId) -> Attribute {
+    dom.element(element).ok().unwrap().attributes.first().unwrap().clone()
+}
+
+#[test]
+#[partial]
+fn section_4_9_an_attr_takes_the_place_of_another() {
+    let mut dom = Dom::new();
+    let d = html_document(&mut dom);
+    let e = element(&mut dom, d, b"p");
+    assert!(dom.set_attribute(e, &s(b"a"), s(b"1")).is_ok() && dom.set_attribute(e, &s(b"b"), s(b"2")).is_ok());
+    let new = dom.create_attribute(d, &s(b"a")).ok().unwrap();
+    assert!(dom.set_attr_value(new, s(b"3")).is_ok());
+    let first = dom.get_attribute_node(e, &s(b"a")).ok().unwrap().unwrap();
+    assert!(dom.set_attribute(e, &s(b"a"), s(b"0")).is_ok());
+    let old = dom.set_attribute_node(e, new).ok().unwrap().unwrap();
+    assert!(old == first && old != new && dom.attribute_names(e) == Ok(vec![s(b"a"), s(b"b")]) && dom.attribute_value(e, b"a") == Ok(Some(s(b"3"))));
+    // The old one keeps its value, and is no element's.
+    assert!(dom.attr_element(old) == Ok(None) && dom.attr_fields(old).ok().unwrap().value == s(b"0") && dom.attr_element(new) == Ok(Some(e)));
+    assert!(dom.set_attribute_node(e, new) == Ok(Some(new)) && dom.remove_attribute_node(e, old) == Err(Exception::NotFound));
+    assert!(dom.set_attribute(e, &s(b"a"), s(b"4")).is_ok() && dom.text_content(new) == Ok(Some(s(b"4"))));
+    assert!(dom.set_text_content(new, &s(b"5")).is_ok() && dom.attribute_value(e, b"a") == Ok(Some(s(b"5"))));
+    assert!(dom.attr_fields(e).err() == Some(Exception::InvalidState));
+}
+
+#[test]
+#[partial]
+fn section_4_10_and_4_11_data_is_counted_in_code_units() {
+    let mut dom = Dom::new();
+    let d = html_document(&mut dom);
+    let b = body(&dom, d);
+    // U+1F40D takes two units, and may be cut in half.
+    let t = dom.create_text(d, vec![0x61, 0xD83D, 0xDC0D, 0x62]).ok().unwrap();
+    assert!(dom.length(t) == Ok(4) && dom.substring_data(t, 2, 9) == Ok(vec![0xDC0D, 0x62]) && dom.substring_data(t, 5, 0) == Err(Exception::IndexSize));
+    assert!(dom.substring_data(t, 4, 1) == Ok(vec![]) && dom.substring_data(b, 0, 0) == Err(Exception::InvalidState));
+    put(&mut dom, t, b);
+    let observer = watch(&mut dom, b);
+    let _ = dom.take_effects();
+    assert!(dom.replace_data(t, 3, 100, &s(b"xy")).is_ok() && dom.take_effects() == [Effect::DataReplaced(t), Effect::ChildrenChanged(b)]);
+    let records = dom.take_records(observer).ok().unwrap();
+    assert!(records.len() == 1 && records[0].target == t && records[0].old_value == Some(vec![0x61, 0xD83D, 0xDC0D, 0x62]));
+    // splitText(): the new node is there before the data is cut.
+    let rest = dom.split_text(t, 1).ok().unwrap();
+    assert!(children(&dom, b) == [t, rest] && dom.node(rest).ok().unwrap().data() == Some(&vec![0xD83D, 0xDC0D, 0x78, 0x79]));
+    let kinds: Vec<RecordKind> = dom.take_records(observer).ok().unwrap().iter().map(|r| r.kind).collect();
+    assert!(kinds == [RecordKind::ChildList, RecordKind::CharacterData]);
+    assert!(dom.replace_data(b, 0, 0, &[]) == Err(Exception::InvalidState) && dom.split_text(b, 0) == Err(Exception::InvalidState));
+}
+
+#[test]
+#[partial]
+fn section_6_1_an_iterator_follows_removals_both_ways() {
+    let mut dom = Dom::new();
+    let d = html_document(&mut dom);
+    let b = body(&dom, d);
+    let made: Vec<NodeId> = [b"a", b"b", b"c"].iter().map(|tag| element(&mut dom, d, *tag)).collect();
+    let (x, y, z) = (at(&made, 0), at(&made, 1), at(&made, 2));
+    for n in [x, y, z] {
+        put(&mut dom, n, b);
+    }
+    let it = dom.create_node_iterator(b, 1).ok().unwrap();
+    assert!(crate::traversal::live_iterators(&dom) == [it]);
+    for wanted in [b, x, y] {
+        assert!(iterate(&mut dom, it, true) == Some(wanted));
+    }
+    assert!(iterate(&mut dom, it, false) == Some(y));
+    // The pointer is before y: with y gone it is before z, and with z gone after what is last then.
+    assert!(dom.pre_remove(y, b).is_ok());
+    assert!(dom.node_iterator_state(it).ok().unwrap() == (b, Pointer { node: z, before: true }, 1));
+    assert!(dom.pre_remove(z, b).is_ok());
+    assert!(dom.node_iterator_state(it).ok().unwrap().1 == Pointer { node: x, before: false });
+    // The root's own removal changes nothing, nor that of a node elsewhere.
+    assert!(dom.remove_self(b).is_ok() && dom.node_iterator_state(it).ok().unwrap().1 == Pointer { node: x, before: false });
+    // whatToShow.
+    let t = text(&mut dom, d, b"t");
+    let show = crate::traversal::shows;
+    assert!(show(&dom, 1, x) == Ok(true) && show(&dom, 4, x) == Ok(false) && show(&dom, 4, t) == Ok(true) && show(&dom, SHOW_ALL, d) == Ok(true));
+    assert!(dom.create_node_iterator(1_000_000, 1) == Err(Exception::Stale));
+}
+
+#[test]
+#[partial]
+fn section_7_1_token_lists() {
+    let mut dom = Dom::new();
+    let d = html_document(&mut dom);
+    let e = element(&mut dom, d, b"p");
+    let (a, b, c) = (s(b"a"), s(b"b"), s(b"c"));
+    // An absent attribute stays absent while the set is empty.
+    assert!(dom.token_remove(e, b"class", &[a.clone()]).is_ok() && dom.has_attribute(e, &s(b"class")) == Ok(false));
+    assert!(dom.token_add(e, b"class", &[a.clone(), b.clone(), c.clone()]).is_ok());
+    assert!(dom.token_contains(e, b"class", &b) == Ok(true) && dom.token_contains(e, b"class", &s(b"B")) == Ok(false));
+    // The first of the two gets the new token, the other goes.
+    assert!(dom.token_replace(e, b"class", &a, &c) == Ok(true) && dom.attribute_value(e, b"class") == Ok(Some(s(b"c b"))));
+    assert!(dom.token_replace(e, b"class", &b, &c) == Ok(true) && dom.token_set(e, b"class") == Ok(vec![c.clone()]));
+    assert!(dom.token_replace(e, b"class", &c, &c) == Ok(true) && dom.token_set(e, b"class") == Ok(vec![c.clone()]));
+    assert!(dom.token_replace(e, b"class", &a, &b) == Ok(false) && dom.token_replace(e, b"class", &s(b" "), &s(b"")) == Err(Exception::Syntax));
+    let toggled = |dom: &mut Dom, token: &[u16], force: Option<bool>| dom.token_toggle(e, b"class", token, force);
+    assert!(toggled(&mut dom, &a, Some(false)) == Ok(false) && toggled(&mut dom, &a, Some(true)) == Ok(true) && toggled(&mut dom, &a, Some(true)) == Ok(true));
+    assert!(dom.attribute_value(e, b"class") == Ok(Some(s(b"c a"))) && toggled(&mut dom, &c, None) == Ok(false));
+    assert!(dom.token_remove(e, b"class", &[a]).is_ok() && dom.attribute_value(e, b"class") == Ok(Some(s(b""))));
+    // dataset's names (HTML Standard §3.2.6.6).
+    assert!(crate::tokens::dataset_name(&s(b"data-a-bc-1-d")) == Some(s(b"aBc-1D")) && crate::tokens::dataset_name(&s(b"data-A")) == None);
+    assert!(crate::tokens::dataset_name(&s(b"dat")) == None && dom.dataset_set(e, &s(b"aB c"), s(b"")) == Err(Exception::InvalidCharacter));
+    assert!(dom.dataset_set(e, &s(b"aB"), s(b"1")).is_ok() && dom.dataset_delete(e, &s(b"aB")).is_ok() && dom.dataset(e).ok().unwrap().len() == 0);
+}
+
+// ---- What HTML adds, the limits, and releasing.
+
+#[test]
+#[partial]
+fn a_form_owner_goes_when_the_two_part() {
+    let mut dom = Dom::new();
+    let d = html_document(&mut dom);
+    let b = body(&dom, d);
+    let form = element(&mut dom, d, b"form");
+    let input = element(&mut dom, d, b"input");
+    let around = element(&mut dom, d, b"div");
+    put(&mut dom, around, b);
+    put(&mut dom, form, around);
+    put(&mut dom, input, around);
+    let owner = |dom: &Dom| dom.element(input).ok().unwrap().form_owner;
+    assert!(dom.set_form_owner(input, Some(form)).is_ok());
+    // Together they stay together.
+    assert!(dom.pre_remove(around, b).is_ok() && owner(&dom) == Some(form));
+    assert!(dom.pre_remove(input, around).is_ok() && owner(&dom).is_none());
+    put(&mut dom, input, around);
+    assert!(dom.set_form_owner(input, Some(form)).is_ok() && dom.pre_remove(form, around).is_ok() && owner(&dom).is_none());
+}
+
+#[test]
+#[partial]
+fn a_nonce_can_be_hidden() {
+    let mut dom = Dom::new();
+    let d = html_document(&mut dom);
+    let e = element(&mut dom, d, b"script");
+    assert!(dom.nonce(e) == Ok(None) && dom.set_attribute(e, &s(b"nonce"), s(b"n")).is_ok() && dom.nonce(e) == Ok(Some(s(b"n"))));
+    let _ = dom.take_effects();
+    assert!(dom.hide_nonce(e).is_ok() && dom.take_effects().len() == 0);
+    assert!(dom.nonce(e) == Ok(Some(s(b"n"))) && dom.attribute_value(e, b"nonce") == Ok(Some(s(b""))));
+    assert!(dom.hide_nonce(e).is_ok() && dom.nonce(e) == Ok(Some(s(b"n"))));
+    // The property leaves the attribute alone, and the attribute's next value counts again, or that it has none.
+    assert!(dom.set_nonce(e, s(b"z")).is_ok() && dom.nonce(e) == Ok(Some(s(b"z"))) && dom.attribute_value(e, b"nonce") == Ok(Some(s(b""))));
+    assert!(dom.set_attribute(e, &s(b"nonce"), s(b"m")).is_ok() && dom.nonce(e) == Ok(Some(s(b"m"))));
+    assert!(dom.remove_attribute(e, &s(b"nonce")).is_ok() && dom.nonce(e) == Ok(Some(s(b""))));
+}
+
+#[test]
+#[partial]
+fn a_store_holds_no_more_than_its_limit() {
+    let mut dom = Dom::with_limit(9);
+    let d = dom.create_document(true, b"text/html").ok().unwrap();
+    let a = element(&mut dom, d, b"a");
+    let x = element(&mut dom, d, b"b");
+    let y = element(&mut dom, d, b"i");
+    put(&mut dom, x, a);
+    put(&mut dom, y, x);
+    // One copy of `a` fits, and of the second a part would.
+    let _ = dom.take_effects();
+    let copy = dom.clone_node(a, None, true).ok().unwrap();
+    assert!(dom.live() == 7 && dom.take_effects().len() > 0);
+    assert!(dom.clone_node(a, None, true) == Err(Exception::ResourceLimit) && dom.live() == 7 && dom.take_effects().len() == 0);
+    assert!(dom.create_html_document(None) == Err(Exception::ResourceLimit) && dom.live() == 7 && dom.take_effects().len() == 0);
+    assert!(dom.append(d, vec![NodeOrString::String(s(b"1")), NodeOrString::String(s(b"2"))]) == Err(Exception::ResourceLimit) && dom.live() == 7);
+    // A released node makes room, and its number stays its own.
+    let made = dom.capacity();
+    assert!(dom.release_tree(copy) == Ok(true) && dom.live() == 4);
+    assert!(dom.create_comment(d, s(b"c")).ok().unwrap() >= made && dom.node(copy).err() == Some(Exception::Stale));
+    let mut small = Dom::with_limit(2);
+    let d = small.create_document(true, b"text/html").ok().unwrap();
+    assert!(small.create_element(d, Namespace::Html, None, s(b"template")) == Err(Exception::ResourceLimit) && small.live() == 1);
+    assert!(Dom::with_limit(0).create_document(true, b"").err() == Some(Exception::ResourceLimit));
+}
+
+#[test]
+#[partial]
+fn releasing_forgets_what_was_on_the_nodes() {
+    let mut dom = Dom::new();
+    let d = html_document(&mut dom);
+    let x = element(&mut dom, d, b"p");
+    let observer = watch(&mut dom, x);
+    assert!(dom.add_event_listener(Target::Node(x), s(b"go"), 1, false, None, false, None).is_ok() && dom.observed() == [(x, observer)]);
+    assert!(dom.release_tree(x) == Ok(true) && dom.observed().len() == 0 && dom.all_listeners().len() == 0);
+    // A document that owns a node of another tree stays with all it has.
+    let loose = element(&mut dom, d, b"p");
+    assert!(dom.release_tree(d) == Ok(false) && dom.node(d).is_ok());
+    assert!(dom.release_tree(loose) == Ok(true) && dom.release_tree(d) == Ok(true) && dom.live() == 0);
+    // A new inert document is made for one that is gone.
+    let d = html_document(&mut dom);
+    let template = element(&mut dom, d, b"template");
+    let owner = dom.document_data(d).ok().unwrap().template_owner.unwrap();
+    assert!(dom.release_tree(template) == Ok(true) && dom.release_tree(owner) == Ok(false) && dom.release_whole(owner).is_ok());
+    assert!(dom.create_element(d, Namespace::Html, None, s(b"template")).is_ok());
+    let _ = dom.take_effects();
+    assert!(dom.children_parsed(owner) == Err(Exception::Stale) && dom.children_parsed(d) == Err(Exception::InvalidState) && dom.take_effects().len() == 0);
+}
+
+#[test]
+#[partial]
+fn errors_say_what_they_are() {
+    assert!(Exception::HierarchyRequest.name() == Some("HierarchyRequestError") && Exception::Stale.name().is_none());
+    assert!(format!("{}", Exception::Stale) == "the id names no node, or one that was released");
+    assert!(Exception::from(NameError::Namespace) == Exception::Namespace && Exception::from(NameError::InvalidCharacter) == Exception::InvalidCharacter);
+}
+
+// ---- Wrong use, and what a failed call leaves.
+
+#[test]
+#[partial]
+fn insert_never_makes_a_cycle() {
+    let mut dom = Dom::new();
+    let d = html_document(&mut dom);
+    let b = body(&dom, d);
+    let outer = element(&mut dom, d, b"div");
+    let inner = element(&mut dom, d, b"span");
+    assert!(dom.append_child(outer, b).is_ok() && dom.append_child(inner, outer).is_ok());
+    assert!(dom.insert(outer, inner, None, false) == Err(Exception::HierarchyRequest));
+    assert!(dom.insert(outer, outer, None, false) == Err(Exception::HierarchyRequest));
+    assert!(dom.parent(outer) == Ok(Some(b)) && dom.root(inner) == Ok(d));
+}
+
+#[test]
+#[partial]
+fn insert_takes_only_what_a_parent_can_hold() {
+    let mut dom = Dom::new();
+    let d = html_document(&mut dom);
+    let b = body(&dom, d);
+    let t = text(&mut dom, d, b"t");
+    let x = element(&mut dom, d, b"i");
+    let a = dom.create_attribute(d, &s(b"title")).ok().unwrap();
+    let other = html_document(&mut dom);
+    assert!(dom.insert(x, t, None, false) == Err(Exception::HierarchyRequest));
+    assert!(dom.insert(a, b, None, false) == Err(Exception::HierarchyRequest));
+    assert!(dom.insert(other, b, None, false) == Err(Exception::HierarchyRequest));
+    assert!(children(&dom, b).len() == 0 && children(&dom, t).len() == 0);
+}
+
+#[test]
+#[partial]
+fn an_insert_before_a_stranger_changes_nothing() {
+    let mut dom = Dom::new();
+    let d = html_document(&mut dom);
+    let b = body(&dom, d);
+    let old = element(&mut dom, d, b"div");
+    let x = element(&mut dom, d, b"i");
+    let stranger = element(&mut dom, d, b"b");
+    assert!(dom.append_child(old, b).is_ok() && dom.append_child(x, old).is_ok());
+    assert!(dom.insert(x, b, Some(stranger), false) == Err(Exception::NotFound));
+    assert!(dom.parent(x) == Ok(Some(old)));
+    // Before itself is where it is.
+    assert!(dom.insert(old, b, Some(old), false) == Ok(()));
+    assert!(children(&dom, b) == [old]);
+}
+
+#[test]
+#[partial]
+fn only_a_whole_tree_is_released() {
+    let mut dom = Dom::new();
+    let d = html_document(&mut dom);
+    let b = body(&dom, d);
+    let x = element(&mut dom, d, b"div");
+    assert!(dom.append_child(x, b).is_ok());
+    assert!(dom.release_whole(x) == Err(Exception::InvalidState));
+    assert!(dom.set_attribute(x, &s(b"id"), s(b"v")).is_ok());
+    let a = dom.get_attribute_node(x, &s(b"id")).ok().unwrap().unwrap();
+    assert!(dom.release_whole(a) == Err(Exception::InvalidState));
+    let template = element(&mut dom, d, b"template");
+    let contents = dom.element(template).ok().unwrap().template_contents.unwrap();
+    assert!(dom.release_whole(contents) == Err(Exception::InvalidState));
+    assert!(dom.node(x).is_ok() && dom.node(a).is_ok() && dom.node(contents).is_ok());
+    assert!(dom.subtree(d).is_ok());
+}
+
+#[test]
+#[partial]
+fn an_iterator_ends_with_its_root() {
+    let mut dom = Dom::new();
+    let d = html_document(&mut dom);
+    let b = body(&dom, d);
+    let gone = element(&mut dom, d, b"div");
+    let iterator = dom.create_node_iterator(gone, SHOW_ALL).ok().unwrap();
+    assert!(dom.release_whole(gone).is_ok());
+    let x = element(&mut dom, d, b"i");
+    assert!(dom.append_child(x, b).is_ok());
+    assert!(dom.pre_remove(x, b) == Ok(x));
+    assert!(dom.iterate(iterator, true, None).err() == Some(Exception::Stale));
+}
+
+#[test]
+#[partial]
+fn a_dropped_iterator_is_stale() {
+    let mut dom = Dom::new();
+    let d = html_document(&mut dom);
+    let iterator = dom.create_node_iterator(d, SHOW_ALL).ok().unwrap();
+    dom.drop_node_iterator(iterator);
+    assert!(dom.iterate(iterator, true, None).err() == Some(Exception::Stale));
+    assert!(dom.node_iterator_state(iterator).err() == Some(Exception::Stale));
+}
+
+#[test]
+#[partial]
+fn a_document_is_never_adopted() {
+    let mut dom = Dom::new();
+    let d = html_document(&mut dom);
+    let other = html_document(&mut dom);
+    assert!(dom.adopt(other, d) == Err(Exception::NotSupported));
+    assert!(dom.node_document(other) == Ok(other));
+}
+
+#[test]
+#[partial]
+fn a_form_owner_is_a_form() {
+    let mut dom = Dom::new();
+    let d = html_document(&mut dom);
+    let input = element(&mut dom, d, b"input");
+    let form = element(&mut dom, d, b"form");
+    assert!(dom.set_form_owner(input, Some(input)) == Err(Exception::InvalidState));
+    assert!(dom.set_form_owner(input, Some(form)).is_ok());
+    assert!(dom.element(input).ok().unwrap().form_owner == Some(form));
+}
+
+#[test]
+#[partial]
+fn a_failed_call_leaves_no_nodes() {
+    let mut dom = Dom::new();
+    let d = html_document(&mut dom);
+    let live = dom.live();
+    assert!(dom.create_xml_document(None, &s(b"a b"), None).err() == Some(Exception::InvalidCharacter));
+    assert!(dom.live() == live);
+    assert!(dom.insert_adjacent_text(d, &s(b"nowhere"), s(b"t")).err() == Some(Exception::Syntax));
+    assert!(dom.live() == live);
+    assert!(dom.append(d, vec![NodeOrString::String(s(b"t"))]).err() == Some(Exception::HierarchyRequest));
+    assert!(dom.live() == live);
+}
+
+#[test]
+#[partial]
+fn appending_several_nodes_leaves_nothing_but_them() {
+    let mut dom = Dom::new();
+    let d = html_document(&mut dom);
+    let b = body(&dom, d);
+    let live = dom.live();
+    assert!(dom.append(b, vec![NodeOrString::String(s(b"a")), NodeOrString::String(s(b"b"))]).is_ok());
+    assert!(children(&dom, b).len() == 2 && dom.live().saturating_sub(live) == 2);
+    for effect in dom.take_effects() {
+        if let Effect::Removed { old_ancestor, .. } = effect {
+            assert!(dom.node(old_ancestor).is_ok());
+        }
+    }
+}
+
+#[test]
+#[partial]
+fn a_change_that_meets_a_limit_changes_nothing() {
+    // The deepest child is not replaced by a tree of two.
+    let mut dom = Dom::new();
+    let d = html_document(&mut dom);
+    let mut parent = body(&dom, d);
+    while dom.depth(parent).ok().unwrap() < MAX_DEPTH - 1 {
+        let next = element(&mut dom, d, b"p");
+        put(&mut dom, next, parent);
+        parent = next;
+    }
+    let last = element(&mut dom, d, b"p");
+    put(&mut dom, last, parent);
+    let tall = element(&mut dom, d, b"p");
+    let below = element(&mut dom, d, b"p");
+    put(&mut dom, below, tall);
+    let _ = dom.take_effects();
+    assert!(dom.replace(last, tall, parent) == Err(Exception::ResourceLimit) && dom.replace_all(Some(tall), parent) == Err(Exception::ResourceLimit));
+    assert!(children(&dom, parent) == [last] && dom.take_effects().len() == 0);
+    // A template goes to another document only if there is room for the document of its contents.
+    let mut dom = Dom::with_limit(6);
+    let from = dom.create_document(true, b"text/html").ok().unwrap();
+    let to = dom.create_document(true, b"text/html").ok().unwrap();
+    let around = dom.create_fragment(from).ok().unwrap();
+    let template = element(&mut dom, from, b"template");
+    put(&mut dom, template, around);
+    let _ = dom.take_effects();
+    assert!(dom.live() == 6);
+    let full = Err(Exception::ResourceLimit);
+    assert!(dom.adopt_node(around, to) == full && dom.adopt_node(template, to) == full && dom.pre_insert(template, to, None) == full && dom.append_child(around, to) == full);
+    assert!(children(&dom, around) == [template] && dom.node_document(template) == Ok(from) && dom.node_document(around) == Ok(from));
+    assert!(dom.take_effects().len() == 0);
+}
+
+// ---- The README's example.
+
+/// A list with an entry for each of `names`, whose clicks callback 1 hears.
+fn readme_list(dom: &mut Dom, document: NodeId, names: &[&[u8]]) -> Result<NodeId, Exception> {
+    let list = dom.create_element_checked(document, &name::ascii(b"ul"))?;
+    for name in names {
+        let entry = dom.create_element_checked(document, &name::ascii(b"li"))?;
+        dom.set_text_content(entry, &name::ascii(name))?;
+        dom.append_child(entry, list)?;
+    }
+    dom.add_event_listener(Target::Node(list), name::ascii(b"click"), 1, false, None, false, None)?;
+    Ok(list)
+}
+
+/// Clicks `node`: the callbacks that heard it, in order.
+fn readme_click(dom: &mut Dom, node: NodeId) -> Result<Vec<u64>, Exception> {
+    let mut event = Event::new(name::ascii(b"click"), true, true, false, 0.0);
+    let mut dispatch = Dispatch::start(dom, &mut event, Target::Node(node), None, None)?;
+    let mut called = Vec::new();
+    for _ in 0..1000 {
+        let Some(listener) = dispatch.next(dom, &mut event) else { break };
+        // Call what listener.callback stands for. It may change the tree, the listeners and the event.
+        called.push(listener.callback);
+    }
+    Ok(called)
+}
+
+#[test]
+#[partial]
+fn the_readmes_example_does_what_it_says() {
+    let mut dom = Dom::new();
+    let document = dom.create_html_document(None).ok().unwrap();
+    let list = readme_list(&mut dom, document, &[b"one", b"two"]).ok().unwrap();
+    let entry = at(&dom.elements_by_tag_name(list, &s(b"li")).ok().unwrap(), 1);
+    assert!(readme_click(&mut dom, entry) == Ok(vec![1]) && dom.text_content(list) == Ok(Some(s(b"onetwo"))));
+}

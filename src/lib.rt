@@ -1,0 +1,51 @@
+// Copyright 2026 The nest contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The node tree of the DOM Standard, its events and its mutation observers, for a program that has no browser: documents,
+//! elements, attributes and text, which it makes, changes, searches and walks as a script in a page would.
+//!
+//! [`node::Dom`] is a store of any number of documents and their nodes. A node is named by its number, a [`node::NodeId`]. The
+//! number of a released node, or one that was never given, gives `Exception::Stale`. A number of another store is not noticed.
+//! A released node's place is not used again, so a store grows with every node ever made.
+//!
+//! The program that uses the store is called the *host* here. The store calls no code of the host's but selector matchers and
+//! one filter, which only read. Whatever may change the tree, the host runs between two calls: listeners
+//! ([`events::Dispatch`]), the callbacks of observers ([`observe`]), the filters of traversals ([`traversal`]), and the steps
+//! that other standards add to a change ([`mutate::Effect`]).
+//!
+//! | Module | What it holds |
+//! |---|---|
+//! | `node` | the store, the kinds of nodes, and the way from one node to another |
+//! | `name` | strings of UTF-16 units, namespaces and the checks of names |
+//! | `mutate` | insert, remove, replace, move and adopt, and the effects that they record for the host |
+//! | `api` | the methods that make nodes, and those of ParentNode, ChildNode and insertAdjacent |
+//! | `content` | attributes, character data, textContent, normalize and cloning |
+//! | `attr` | Attr nodes, made on demand for an element's attributes |
+//! | `query` | getElementById, lists of elements, comparing nodes, namespace lookups, selectors of the host's |
+//! | `tokens` | token lists such as classList, and dataset |
+//! | `pi` | the attributes of processing instructions |
+//! | `traversal` | NodeIterator and TreeWalker |
+//! | `events` | listeners and dispatch |
+//! | `observe` | mutation observers and their records |
+//!
+//! Every function ends, does not panic and stays in bounds, whatever it is given. That the tree is as the DOM Standard says is
+//! tested, and not proved.
+
+#![targets("x86_64-linux")]
+#![total]
+
+pub mod api;
+pub mod attr;
+pub mod content;
+pub mod events;
+pub mod mutate;
+pub mod name;
+pub mod node;
+pub mod observe;
+pub mod pi;
+pub mod query;
+pub mod tokens;
+pub mod traversal;
+
+#[cfg(test)]
+mod tests;

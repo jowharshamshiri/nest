@@ -1,0 +1,10 @@
+schema = 1
+name = "nest"
+kind = "lib"
+version = "{{ project.version }}"
+toolchain = "0.3.58"
+description = "The DOM Standard node tree: documents, elements and text, their mutation, events, mutation observers and traversal"
+homepage = "https://github.com/jowharshamshiri/nest"
+license = "Apache-2.0"
+
+[dependencies]

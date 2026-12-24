@@ -1,0 +1,438 @@
+// Copyright 2026 The nest contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The methods of Document, DOMImplementation, ParentNode, ChildNode and Element that build on the mutation
+//! algorithms (DOM Standard): the creation methods with their name checks, prepend, append, replaceChildren,
+//! before, after, replaceWith, remove, and insertAdjacentElement and insertAdjacentText.
+
+use crate::mutate::Effect;
+use crate::name::{self, Context, DomString, Namespace};
+use crate::node::{Dom, Exception, NodeId};
+use std::vec::Vec;
+
+/// An argument of the methods that take `(Node or DOMString)...`.
+#[derive(Clone, Drop)]
+pub enum NodeOrString {
+    Node(NodeId),
+    String(DomString),
+}
+
+/// The node that "convert nodes into a node" gave.
+#[derive(Clone, Copy, Drop)]
+struct Converted {
+    node: NodeId,
+    /// Whether a node of the caller's is it or in it.
+    given: bool,
+    /// Whether it is a fragment made to hold several.
+    fragment: bool,
+    /// How many effects there were before the nodes went into it, and after.
+    start: usize,
+    middle: usize,
+}
+
+pub(crate) fn is_name_start(c: u32) -> bool {
+    c == 0x3A || (c >= 0x41 && c <= 0x5A) || c == 0x5F || (c >= 0x61 && c <= 0x7A) || (c >= 0xC0 && c <= 0xD6)
+        || (c >= 0xD8 && c <= 0xF6) || (c >= 0xF8 && c <= 0x2FF) || (c >= 0x370 && c <= 0x37D) || (c >= 0x37F && c <= 0x1FFF)
+        || (c >= 0x200C && c <= 0x200D) || (c >= 0x2070 && c <= 0x218F) || (c >= 0x2C00 && c <= 0x2FEF)
+        || (c >= 0x3001 && c <= 0xD7FF) || (c >= 0xF900 && c <= 0xFDCF) || (c >= 0xFDF0 && c <= 0xFFFD)
+        || (c >= 0x10000 && c <= 0xEFFFF)
+}
+
+pub(crate) fn is_name_part(c: u32) -> bool {
+    is_name_start(c) || c == 0x2D || c == 0x2E || (c >= 0x30 && c <= 0x39) || c == 0xB7
+        || (c >= 0x300 && c <= 0x36F) || (c >= 0x203F && c <= 0x2040)
+}
+
+/// Whether `text` matches the XML Name production.
+pub fn is_xml_name(text: &[u16]) -> bool {
+    if text.len() == 0 {
+        return false;
+    }
+    let mut i = 0;
+    let mut first = true;
+    while i < text.len() {
+        let (c, n) = name::code_point(&text[i..]);
+        if first && !is_name_start(c) {
+            return false;
+        }
+        if !first && !is_name_part(c) {
+            return false;
+        }
+        first = false;
+        i += n;
+    }
+    true
+}
+
+fn contains_pi_end(data: &[u16]) -> bool {
+    let mut previous: u16 = 0;
+    for &u in data {
+        if previous == 0x3F && u == 0x3E {
+            return true;
+        }
+        previous = u;
+    }
+    false
+}
+
+impl Dom {
+    /// `createElement(localName)`.
+    pub fn create_element_checked(&mut self, document: NodeId, local: &[u16]) -> Result<NodeId, Exception> {
+        if !name::is_valid_element_local_name(local) {
+            return Err(Exception::InvalidCharacter);
+        }
+        let data = self.document_data(document)?;
+        let html = data.html;
+        let xhtml = data.content_type.len() == 21 && &data.content_type[..] == b"application/xhtml+xml";
+        let local = if html { name::ascii_lowercase(local) } else { name::copy(local) };
+        let namespace = if html || xhtml { Namespace::Html } else { Namespace::None };
+        self.create_element(document, namespace, None, local)
+    }
+
+    /// `createElementNS(namespace, qualifiedName)`.
+    pub fn create_element_ns(&mut self, document: NodeId, namespace: Option<&[u16]>, qualified: &[u16]) -> Result<NodeId, Exception> {
+        let extracted = name::validate_and_extract(namespace, qualified, Context::Element)?;
+        self.create_element(document, extracted.namespace, extracted.prefix, extracted.local)
+    }
+
+    /// `createProcessingInstruction(target, data)`.
+    pub fn create_processing_instruction_checked(&mut self, document: NodeId, target: &[u16], data: &[u16]) -> Result<NodeId, Exception> {
+        if !is_xml_name(target) || contains_pi_end(data) {
+            return Err(Exception::InvalidCharacter);
+        }
+        self.create_processing_instruction(document, name::copy(target), name::copy(data))
+    }
+
+    /// `createAttribute(localName)`.
+    pub fn create_attribute(&mut self, document: NodeId, local: &[u16]) -> Result<NodeId, Exception> {
+        if !name::is_valid_attribute_local_name(local) {
+            return Err(Exception::InvalidCharacter);
+        }
+        let local = if self.document_data(document)?.html { name::ascii_lowercase(local) } else { name::copy(local) };
+        self.create_attr(document, Namespace::None, None, local, Vec::new())
+    }
+
+    /// `createAttributeNS(namespace, qualifiedName)`.
+    pub fn create_attribute_ns(&mut self, document: NodeId, namespace: Option<&[u16]>, qualified: &[u16]) -> Result<NodeId, Exception> {
+        let extracted = name::validate_and_extract(namespace, qualified, Context::Attribute)?;
+        self.create_attr(document, extracted.namespace, extracted.prefix, extracted.local, Vec::new())
+    }
+
+    /// `createDocumentType(name, publicId, systemId)`.
+    pub fn create_document_type(&mut self, document: NodeId, doctype_name: &[u16], public_id: &[u16], system_id: &[u16]) -> Result<NodeId, Exception> {
+        if !name::is_valid_doctype_name(doctype_name) {
+            return Err(Exception::InvalidCharacter);
+        }
+        self.create_doctype(document, name::copy(doctype_name), name::copy(public_id), name::copy(system_id))
+    }
+
+    /// `createHTMLDocument(title)`.
+    pub fn create_html_document(&mut self, title: Option<&[u16]>) -> Result<NodeId, Exception> {
+        let document = self.create_document(true, b"text/html")?;
+        let steps = self.effects.len();
+        if let Err(error) = self.fill_html_document(document, title) {
+            self.effects.truncate(steps);
+            self.release_whole(document)?;
+            return Err(error);
+        }
+        Ok(document)
+    }
+
+    fn fill_html_document(&mut self, document: NodeId, title: Option<&[u16]>) -> Result<(), Exception> {
+        let doctype = self.create_doctype(document, name::ascii(b"html"), Vec::new(), Vec::new())?;
+        self.append_child(doctype, document)?;
+        let html = self.create_element(document, Namespace::Html, None, name::ascii(b"html"))?;
+        self.append_child(html, document)?;
+        let head = self.create_element(document, Namespace::Html, None, name::ascii(b"head"))?;
+        self.append_child(head, html)?;
+        if let Some(t) = title {
+            let title_element = self.create_element(document, Namespace::Html, None, name::ascii(b"title"))?;
+            self.append_child(title_element, head)?;
+            let text = self.create_text(document, name::copy(t))?;
+            self.append_child(text, title_element)?;
+        }
+        let body = self.create_element(document, Namespace::Html, None, name::ascii(b"body"))?;
+        self.append_child(body, html)?;
+        Ok(())
+    }
+
+    /// `createDocument(namespace, qualifiedName, doctype)`: an XMLDocument. InvalidState if `doctype` is no doctype.
+    pub fn create_xml_document(&mut self, namespace: Option<&[u16]>, qualified: &[u16], doctype: Option<NodeId>) -> Result<NodeId, Exception> {
+        let ns = match namespace {
+            Some(url) => Namespace::from_url(url),
+            None => Namespace::None,
+        };
+        let content_type: &[u8] = match ns {
+            Namespace::Html => b"application/xhtml+xml",
+            Namespace::Svg => b"image/svg+xml",
+            _ => b"application/xml",
+        };
+        if let Some(d) = doctype {
+            if !self.node(d)?.is_doctype() {
+                return Err(Exception::InvalidState);
+            }
+        }
+        let document = self.create_document(false, content_type)?;
+        let mut element: Option<NodeId> = None;
+        if qualified.len() > 0 {
+            match self.create_element_ns(document, namespace, qualified) {
+                Ok(made) => element = Some(made),
+                Err(error) => {
+                    self.release_whole(document)?;
+                    return Err(error);
+                }
+            }
+        }
+        if let Some(d) = doctype {
+            self.append_child(d, document)?;
+        }
+        if let Some(e) = element {
+            self.append_child(e, document)?;
+        }
+        Ok(document)
+    }
+
+    /// `importNode(node, subtree)`.
+    pub fn import_node(&mut self, document: NodeId, node: NodeId, subtree: bool) -> Result<NodeId, Exception> {
+        if self.node(node)?.is_document() {
+            return Err(Exception::NotSupported);
+        }
+        self.clone_node(node, Some(document), subtree)
+    }
+
+    /// "Convert nodes into a node".
+    fn convert_nodes(&mut self, nodes: Vec<NodeOrString>, document: NodeId) -> Result<Converted, Exception> {
+        let start = self.effects.len();
+        // The fragment comes first: at the limit there is nothing to take back then.
+        let single = nodes.len() == 1;
+        let fragment = if single { None } else { Some(self.create_fragment(document)?) };
+        let mut given = false;
+        let mut converted: Vec<NodeId> = Vec::new();
+        let mut failed: Option<Exception> = None;
+        for n in nodes {
+            match n {
+                NodeOrString::Node(id) => {
+                    given = true;
+                    converted.push(id);
+                }
+                NodeOrString::String(s) => match self.create_text(document, s) {
+                    Ok(made) => converted.push(made),
+                    Err(error) => failed = Some(error),
+                },
+            }
+        }
+        let Some(fragment) = fragment else {
+            return match (converted.first(), failed) {
+                (Some(&node), _) => Ok(Converted { node, given, fragment: false, start, middle: start }),
+                (None, Some(error)) => Err(error),
+                (None, None) => Err(Exception::Corrupt),
+            };
+        };
+        for n in converted {
+            if let Err(error) = self.append_child(n, fragment) {
+                failed = Some(error);
+            }
+        }
+        let made = Converted { node: fragment, given, fragment: true, start, middle: self.effects.len() };
+        match failed {
+            Some(error) => {
+                self.give_up(&made)?;
+                Err(error)
+            }
+            None => Ok(made),
+        }
+    }
+
+    /// After a failure: releases what `convert_nodes` made, unless nodes of the caller's are in it. Those stay in the fragment.
+    fn give_up(&mut self, converted: &Converted) -> Result<(), Exception> {
+        if converted.given {
+            return Ok(());
+        }
+        self.effects.truncate(converted.start);
+        self.release_whole(converted.node)
+    }
+
+    /// The end of a method that took `converted`: the fragment that its nodes went through is released, and no effect names it.
+    fn settle(&mut self, converted: &Converted, done: Result<(), Exception>) -> Result<(), Exception> {
+        if done.is_err() {
+            self.give_up(converted)?;
+            return done;
+        }
+        if !converted.fragment {
+            return Ok(());
+        }
+        let passed = converted.node;
+        let mut kept: Vec<Effect> = Vec::new();
+        let mut index: usize = 0;
+        for effect in core::mem::replace(&mut self.effects, Vec::new()) {
+            let through = index >= converted.start && match &effect {
+                Effect::Inserted(_) => index < converted.middle,
+                Effect::Removed { old_ancestor, .. } => *old_ancestor == passed,
+                Effect::ChildrenChanged(node) => *node == passed,
+                _ => false,
+            };
+            if !through {
+                kept.push(effect);
+            }
+            index = index.saturating_add(1);
+        }
+        self.effects = kept;
+        self.release_whole(passed)
+    }
+
+    fn document_of(&self, node: NodeId) -> Result<NodeId, Exception> {
+        let n = self.node(node)?;
+        Ok(if n.is_document() { node } else { n.document })
+    }
+
+    /// `prepend(nodes...)`.
+    pub fn prepend(&mut self, parent: NodeId, nodes: Vec<NodeOrString>) -> Result<(), Exception> {
+        let document = self.document_of(parent)?;
+        let converted = self.convert_nodes(nodes, document)?;
+        let first = self.first_child(parent)?;
+        let done = self.pre_insert(converted.node, parent, first);
+        self.settle(&converted, done.map(|_| ()))
+    }
+
+    /// `append(nodes...)`.
+    pub fn append(&mut self, parent: NodeId, nodes: Vec<NodeOrString>) -> Result<(), Exception> {
+        let document = self.document_of(parent)?;
+        let converted = self.convert_nodes(nodes, document)?;
+        let done = self.append_child(converted.node, parent);
+        self.settle(&converted, done.map(|_| ()))
+    }
+
+    /// `replaceChildren(nodes...)`.
+    pub fn replace_children(&mut self, parent: NodeId, nodes: Vec<NodeOrString>) -> Result<(), Exception> {
+        let document = self.document_of(parent)?;
+        let converted = self.convert_nodes(nodes, document)?;
+        let mut done = self.ensure_pre_insert_validity_excluding_children(converted.node, parent);
+        if done.is_ok() {
+            done = self.replace_all(Some(converted.node), parent);
+        }
+        self.settle(&converted, done)
+    }
+
+    fn in_nodes(nodes: &[NodeOrString], node: NodeId) -> bool {
+        for n in nodes {
+            if let NodeOrString::Node(id) = n {
+                if *id == node {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// `before(nodes...)`.
+    pub fn before(&mut self, child: NodeId, nodes: Vec<NodeOrString>) -> Result<(), Exception> {
+        let Some(parent) = self.node(child)?.parent else { return Ok(()) };
+        let mut viable = self.previous_sibling(child)?;
+        let mut fuel = self.nodes.len() + 1;
+        while let Some(s) = viable {
+            if fuel == 0 {
+                return Err(Exception::Corrupt);
+            }
+            fuel -= 1;
+            if !Dom::in_nodes(&nodes, s) {
+                break;
+            }
+            viable = self.previous_sibling(s)?;
+        }
+        let document = self.node(child)?.document;
+        let converted = self.convert_nodes(nodes, document)?;
+        let reference = match viable {
+            None => self.first_child(parent)?,
+            Some(v) => self.next_sibling(v)?,
+        };
+        let done = self.pre_insert(converted.node, parent, reference);
+        self.settle(&converted, done.map(|_| ()))
+    }
+
+    fn viable_next(&self, child: NodeId, nodes: &[NodeOrString]) -> Result<Option<NodeId>, Exception> {
+        let mut viable = self.next_sibling(child)?;
+        let mut fuel = self.nodes.len() + 1;
+        while let Some(s) = viable {
+            if fuel == 0 {
+                return Err(Exception::Corrupt);
+            }
+            fuel -= 1;
+            if !Dom::in_nodes(nodes, s) {
+                break;
+            }
+            viable = self.next_sibling(s)?;
+        }
+        Ok(viable)
+    }
+
+    /// `after(nodes...)`.
+    pub fn after(&mut self, child: NodeId, nodes: Vec<NodeOrString>) -> Result<(), Exception> {
+        let Some(parent) = self.node(child)?.parent else { return Ok(()) };
+        let viable = self.viable_next(child, &nodes)?;
+        let document = self.node(child)?.document;
+        let converted = self.convert_nodes(nodes, document)?;
+        let done = self.pre_insert(converted.node, parent, viable);
+        self.settle(&converted, done.map(|_| ()))
+    }
+
+    /// `replaceWith(nodes...)`.
+    pub fn replace_with(&mut self, child: NodeId, nodes: Vec<NodeOrString>) -> Result<(), Exception> {
+        let Some(parent) = self.node(child)?.parent else { return Ok(()) };
+        let viable = self.viable_next(child, &nodes)?;
+        let document = self.node(child)?.document;
+        let converted = self.convert_nodes(nodes, document)?;
+        let done = if self.node(child)?.parent == Some(parent) {
+            self.replace(child, converted.node, parent)
+        } else {
+            self.pre_insert(converted.node, parent, viable)
+        };
+        self.settle(&converted, done.map(|_| ()))
+    }
+
+    /// ChildNode's `remove()`.
+    pub fn remove_self(&mut self, child: NodeId) -> Result<(), Exception> {
+        if self.node(child)?.parent.is_none() {
+            return Ok(());
+        }
+        self.remove(child, false)
+    }
+
+    /// Where `position` is beside or in `element`, matched ASCII case-insensitively: a parent and the child to insert before.
+    /// None beside an element without a parent, and Syntax if it is none of the four.
+    fn adjacent(&self, element: NodeId, position: &[u16]) -> Result<Option<(NodeId, Option<NodeId>)>, Exception> {
+        let lowered = name::ascii_lowercase(position);
+        let parent = self.node(element)?.parent;
+        if name::is(&lowered, b"beforebegin") {
+            Ok(parent.map(|above| (above, Some(element))))
+        } else if name::is(&lowered, b"afterbegin") {
+            Ok(Some((element, self.first_child(element)?)))
+        } else if name::is(&lowered, b"beforeend") {
+            Ok(Some((element, None)))
+        } else if name::is(&lowered, b"afterend") {
+            let next = self.next_sibling(element)?;
+            Ok(parent.map(|above| (above, next)))
+        } else {
+            Err(Exception::Syntax)
+        }
+    }
+
+    /// "Insert adjacent" of `node`: `insertAdjacentElement(where, element)`.
+    pub fn insert_adjacent(&mut self, element: NodeId, position: &[u16], node: NodeId) -> Result<Option<NodeId>, Exception> {
+        match self.adjacent(element, position)? {
+            Some((parent, child)) => Ok(Some(self.pre_insert(node, parent, child)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// `insertAdjacentText(where, data)`.
+    pub fn insert_adjacent_text(&mut self, element: NodeId, position: &[u16], data: DomString) -> Result<(), Exception> {
+        let Some((parent, child)) = self.adjacent(element, position)? else { return Ok(()) };
+        let document = self.node(element)?.document;
+        let text = self.create_text(document, data)?;
+        if let Err(error) = self.pre_insert(text, parent, child) {
+            self.release_whole(text)?;
+            return Err(error);
+        }
+        Ok(())
+    }
+}
