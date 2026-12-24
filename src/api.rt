@@ -262,21 +262,21 @@ impl Dom {
             return Ok(());
         }
         let passed = converted.node;
-        let mut kept: Vec<Effect> = Vec::new();
-        let mut index: usize = 0;
-        for effect in core::mem::replace(&mut self.effects, Vec::new()) {
-            let through = index >= converted.start && match &effect {
+        // Only this call's effects are gone through: the host may have left many before.
+        let mut index = converted.start.min(self.effects.len());
+        let later: Vec<Effect> = self.effects.drain(index..).collect();
+        for effect in later {
+            let through = match &effect {
                 Effect::Inserted(_) => index < converted.middle,
                 Effect::Removed { old_ancestor, .. } => *old_ancestor == passed,
                 Effect::ChildrenChanged(node) => *node == passed,
                 _ => false,
             };
             if !through {
-                kept.push(effect);
+                self.effects.push(effect);
             }
             index = index.saturating_add(1);
         }
-        self.effects = kept;
         self.release_whole(passed)
     }
 

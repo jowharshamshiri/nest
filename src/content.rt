@@ -10,6 +10,14 @@ use crate::node::{Attribute, Dom, Exception, Kind, Mode, NodeId, ScriptState, Do
 use crate::observe::RecordKind;
 use std::vec::Vec;
 
+/// Puts `data` in place of `count` units of `text` from `offset`: what is before them is not gone through.
+fn replace_units(text: &mut DomString, offset: usize, count: usize, data: &[u16]) {
+    let from = offset.min(text.len());
+    let after: Vec<u16> = text.drain(from..).collect();
+    text.extend_from_slice(data);
+    text.extend_from_slice(after.get(count..).unwrap_or(&[]));
+}
+
 impl Dom {
     /// Whether the element is in the HTML namespace and its node document is an HTML document.
     pub fn is_html_element_in_html_document(&self, element: NodeId) -> Result<bool, Exception> {
@@ -264,26 +272,19 @@ impl Dom {
         }
         let count = if count > length - offset { length - offset } else { count };
         let old = match self.node(node)?.data() {
-            Some(d) => name::copy(d),
+            // Only an observer asks for it.
+            Some(d) => if self.is_observed() { name::copy(d) } else { Vec::new() },
             None => return Err(Exception::InvalidState),
         };
         self.queue_record_with_old_value(RecordKind::CharacterData, node, None, None, Some(&old), &[], &[], None, None)?;
-        let mut new: DomString = Vec::new();
-        if offset <= old.len() && offset + count <= old.len() {
-            new.extend_from_slice(&old[..offset]);
-            new.extend_from_slice(data);
-            new.extend_from_slice(&old[offset + count..]);
-        } else {
-            return Err(Exception::Corrupt);
-        }
         match &mut self.node_mut(node)?.kind {
-            Kind::Text(d) | Kind::Cdata(d) | Kind::Comment(d) => *d = new,
+            Kind::Text(d) | Kind::Cdata(d) | Kind::Comment(d) => replace_units(d, offset, count, data),
             Kind::ProcessingInstruction { data: d, attributes, .. } => {
+                replace_units(d, offset, count, data);
                 // "Update attributes from data": the map is cleared, then filled if the data parses.
                 if !pi_attributes_updated {
-                    *attributes = crate::pi::parse_pseudo_attributes(&new).unwrap_or(Vec::new());
+                    *attributes = crate::pi::parse_pseudo_attributes(d).unwrap_or(Vec::new());
                 }
-                *d = new
             }
             _ => return Err(Exception::InvalidState),
         }
@@ -468,7 +469,8 @@ impl Dom {
     }
 
     /// "Clone a node" with `subtree`, into `document` (the node's own when None): cloneNode and importNode. The
-    /// HTML Standard's cloning steps for template clone its contents' children into the copy's contents.
+    /// HTML Standard's cloning steps for template clone its contents' children into the copy's contents. The copies have their
+    /// attributes from the start: no `AttributeChanged` tells of them.
     pub fn clone_node(&mut self, node: NodeId, document: Option<NodeId>, subtree: bool) -> Result<NodeId, Exception> {
         let is_document = self.node(node)?.is_document();
         let root_copy = self.clone_single(node, document)?;

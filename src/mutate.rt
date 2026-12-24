@@ -334,9 +334,7 @@ impl Dom {
             return Ok(());
         }
         if is_fragment {
-            for &n in &nodes {
-                self.remove(n, true)?;
-            }
+            self.remove_children(node)?;
             self.queue_tree_record(node, &nodes[..0], &nodes, None, None)?;
         }
         let previous = match child {
@@ -345,66 +343,75 @@ impl Dom {
         };
         let document = self.node(parent)?.document;
         let parent_document = if self.node(parent)?.is_document() { parent } else { document };
+        if !is_fragment {
+            // Out of where it was first: that may be before `child`.
+            self.adopt(node, parent_document)?;
+        }
+        let at = match child {
+            Some(c) => {
+                if self.node(c)?.parent != Some(parent) {
+                    return Err(Exception::NotFound);
+                }
+                self.index(c)?
+            }
+            None => self.node(parent)?.children.len(),
+        };
+        let children = &mut self.node_mut(parent)?.children;
+        if at > children.len() {
+            return Err(Exception::Corrupt);
+        }
+        // In one go: each on its own would move those after it each time.
+        let after: Vec<NodeId> = children.drain(at..).collect();
+        children.extend_from_slice(&nodes);
+        children.extend_from_slice(&after);
+        let mut place = at;
         for &n in &nodes {
             self.adopt(n, parent_document)?;
-            let at = match child {
-                Some(c) => {
-                    if self.node(c)?.parent != Some(parent) {
-                        return Err(Exception::NotFound);
-                    }
-                    self.index(c)?
-                }
-                None => self.node(parent)?.children.len(),
-            };
-            let children = &mut self.node_mut(parent)?.children;
-            if at > children.len() {
-                return Err(Exception::Corrupt);
-            }
-            children.insert(at, n);
             let node = self.node_mut(n)?;
             node.parent = Some(parent);
-            node.place = at;
+            node.place = place;
+            place = place.saturating_add(1);
             for d in self.subtree(n)? {
                 self.effect(Effect::Inserted(d));
             }
         }
+        self.note_shift(parent, place, nodes.len())?;
         if !suppress {
             self.queue_tree_record(parent, &nodes, &nodes[..0], previous, child)?;
         }
         self.effect(Effect::ChildrenChanged(parent));
-        let mut connected: Vec<NodeId> = Vec::new();
-        for &n in &nodes {
-            for d in self.subtree(n)? {
-                connected.push(d);
-            }
-        }
-        for d in connected {
-            if self.is_connected(d)? {
-                self.effect(Effect::Connected(d));
+        if self.is_connected(parent)? {
+            for &n in &nodes {
+                for d in self.subtree(n)? {
+                    self.effect(Effect::Connected(d));
+                }
             }
         }
         Ok(())
     }
 
-    /// Takes the form owner that the parser gave from the elements that a removed or moved tree parts from it (HTML §4.10.18.3): `parent`
-    /// is where the tree was.
-    fn part_forms(&mut self, tree: NodeId, parent: NodeId) -> Result<(), Exception> {
+    /// Takes the form owner that a parser gave from the elements that removed trees part from it (HTML Standard §4.10.18.3): `trees` have
+    /// no parent any more, and `parent` is where they were.
+    fn part_forms(&mut self, trees: &[NodeId], parent: NodeId) -> Result<(), Exception> {
         let mut parted: Vec<NodeId> = Vec::new();
         let mut has_form = false;
-        for d in self.subtree(tree)? {
-            let Kind::Element(element) = &self.node(d)?.kind else { continue };
-            has_form = has_form || element.is_html(b"form");
-            if let Some(form) = element.form_owner {
-                if self.node(form).is_err() || !self.is_inclusive_ancestor(tree, form)? {
-                    parted.push(d);
+        for &tree in trees {
+            for d in self.subtree(tree)? {
+                let Kind::Element(element) = &self.node(d)?.kind else { continue };
+                has_form = has_form || element.is_html(b"form");
+                if let Some(form) = element.form_owner {
+                    if self.node(form).is_err() || self.root(form)? != tree {
+                        parted.push(d);
+                    }
                 }
             }
         }
         if has_form {
-            for d in self.subtree(self.root(parent)?)? {
+            let root = self.root(parent)?;
+            for d in self.subtree(root)? {
                 let Kind::Element(element) = &self.node(d)?.kind else { continue };
                 if let Some(form) = element.form_owner {
-                    if self.node(form).is_err() || (self.is_inclusive_ancestor(tree, form)? && !self.is_inclusive_ancestor(tree, d)?) {
+                    if self.node(form).is_err() || self.root(form)? != root {
                         parted.push(d);
                     }
                 }
@@ -412,6 +419,26 @@ impl Dom {
         }
         for d in parted {
             self.element_mut(d)?.form_owner = None;
+        }
+        Ok(())
+    }
+
+    /// "Remove" for every child of `parent`, from the first, with suppressObservers. One go leaves what one after another would.
+    fn remove_children(&mut self, parent: NodeId) -> Result<(), Exception> {
+        self.node_iterator_pre_remove_children(parent)?;
+        let node = self.node_mut(parent)?;
+        node.shifted = 0;
+        let children = core::mem::replace(&mut node.children, Vec::new());
+        for &c in &children {
+            self.node_mut(c)?.parent = None;
+        }
+        self.part_forms(&children, parent)?;
+        for &c in &children {
+            for d in self.subtree(c)? {
+                self.effect(Effect::Removed { node: d, old_ancestor: parent, subtree: c });
+            }
+            self.add_transient_observers(c, parent)?;
+            self.effect(Effect::ChildrenChanged(parent));
         }
         Ok(())
     }
@@ -429,7 +456,8 @@ impl Dom {
         }
         children.remove(at);
         self.node_mut(node)?.parent = None;
-        self.part_forms(node, parent)?;
+        self.note_shift(parent, at, 1)?;
+        self.part_forms(&[node], parent)?;
         for d in self.subtree(node)? {
             self.effect(Effect::Removed { node: d, old_ancestor: parent, subtree: node });
         }
@@ -493,9 +521,7 @@ impl Dom {
             }
             self.prepare(n, parent)?;
         }
-        for &c in &removed {
-            self.remove(c, true)?;
-        }
+        self.remove_children(parent)?;
         if let Some(n) = node {
             self.insert_valid(n, parent, None, true)?;
         }
@@ -567,6 +593,8 @@ impl Dom {
             siblings.remove(at);
         }
         self.node_mut(node)?.parent = None;
+        self.note_shift(old_parent, at, 1)?;
+        self.part_forms(&[node], old_parent)?;
         self.add_transient_observers(node, old_parent)?;
         let new_previous = match child {
             Some(c) => self.previous_sibling(c)?,
@@ -583,10 +611,10 @@ impl Dom {
             }
             children.insert(insert_at, node);
         }
-        self.part_forms(node, old_parent)?;
         let moving = self.node_mut(node)?;
         moving.parent = Some(parent);
         moving.place = insert_at;
+        self.note_shift(parent, insert_at.saturating_add(1), 1)?;
         for d in self.subtree(node)? {
             self.effect(Effect::Moved { node: d, old_ancestor: old_parent, subtree: node });
         }

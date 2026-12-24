@@ -270,6 +270,7 @@ pub fn observe(dom: &mut Dom, node: NodeId) -> Result<usize, Exception> {
         }
     }
     dom.disconnect(observer)?;
+    dom.drop_observer(observer)?;
     Ok(count)
 }
 

@@ -14,10 +14,11 @@
 
 use crate::name::{self, DomString};
 use crate::node::{Dom, Exception, NodeId, MAX_DEPTH};
+use std::collections::HashMap;
 use std::vec::Vec;
 
 /// An EventTarget.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Target {
     Node(NodeId),
     /// An object of the host's, by the number the host gives it.
@@ -130,12 +131,14 @@ impl Event {
 #[derive(Drop)]
 pub(crate) struct Listeners {
     lists: Vec<(Target, Vec<Listener>)>,
+    /// Where the list of each target is among them.
+    places: HashMap<Target, usize>,
     next_id: u64,
 }
 
 impl Listeners {
     pub(crate) fn new() -> Listeners {
-        Listeners { lists: Vec::new(), next_id: 1 }
+        Listeners { lists: Vec::new(), places: HashMap::new(), next_id: 1 }
     }
 }
 
@@ -161,17 +164,7 @@ fn legacy_type(event_type: &[u16]) -> Option<&'static [u8]> {
 impl Dom {
     /// The index of `target`'s entry in the listener lists.
     fn list_index(&self, target: Target) -> Option<usize> {
-        let count = self.listeners.lists.len();
-        let mut i = 0;
-        while i < count {
-            if let Some((t, _)) = self.listeners.lists.get(i) {
-                if *t == target {
-                    return Some(i);
-                }
-            }
-            i += 1;
-        }
-        None
+        self.listeners.places.get(&target).copied()
     }
 
     fn listener_list(&self, target: Target) -> Option<&Vec<Listener>> {
@@ -212,7 +205,11 @@ impl Dom {
             if j < list.len() {
                 list.remove(j);
             }
+            if list.len() > 0 {
+                return;
+            }
         }
+        self.remove_all_event_listeners(target);
     }
 
     /// "The default passive value" of `event_type` on `target`: true for touch and wheel events on a window, a
@@ -273,6 +270,7 @@ impl Dom {
         }
         let mut list: Vec<Listener> = Vec::new();
         list.push(listener);
+        self.listeners.places.insert(target, self.listeners.lists.len());
         self.listeners.lists.push((target, list));
         Ok(Some(id))
     }
@@ -297,10 +295,12 @@ impl Dom {
 
     /// "Remove all event listeners" of a target.
     pub fn remove_all_event_listeners(&mut self, target: Target) {
-        if let Some(i) = self.list_index(target) {
-            if i < self.listeners.lists.len() {
-                self.listeners.lists.remove(i);
-            }
+        let Some(i) = self.listeners.places.remove(&target) else { return };
+        // The last list takes its place.
+        let Some(last) = self.listeners.lists.pop() else { return };
+        if let Some(place) = self.listeners.lists.get_mut(i) {
+            self.listeners.places.insert(last.0, i);
+            *place = last;
         }
     }
 
@@ -315,7 +315,7 @@ impl Dom {
         None
     }
 
-    /// The listeners of every target that has some, whose callbacks the host keeps.
+    /// The listeners of every target that has some, whose callbacks the host keeps. The order of the targets means nothing.
     pub fn all_listeners(&self) -> &Vec<(Target, Vec<Listener>)> {
         &self.listeners.lists
     }

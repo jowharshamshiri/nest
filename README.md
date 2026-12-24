@@ -62,7 +62,7 @@ it is.
 | `pi` | The attributes of a processing instruction: `pi_get_attribute`, `pi_set_attribute` and the like |
 | `traversal` | NodeIterator: `create_node_iterator`, `iterate`, `drop_node_iterator`. TreeWalker: `Walker`, `Walk`, `Motion` |
 | `events` | `add_event_listener`, `remove_event_listener`, `Event`, `Target`, `Dispatch` |
-| `observe` | `create_observer`, `observe`, `take_records`, `disconnect`, `take_microtask_request`, `begin_notify`, `Record` |
+| `observe` | `create_observer`, `observe`, `take_records`, `disconnect`, `drop_observer`, `take_microtask_request`, `begin_notify`, `Record` |
 | `name` | `DomString`, `Namespace` and its URLs, `ascii`, the checks of names, `validate_and_extract` |
 
 ## How it works with your program
@@ -72,7 +72,7 @@ nest calls no code of yours but a `Matcher` and the filter of `elements_named`, 
 - **Listeners** are numbers of your choice. `Dispatch::start` makes the event's path, and each `next` gives one listener to call, until it gives `None`. A
   dispatch that is left before that leaves the event `dispatching`. `Target::Host` is an object of yours that has listeners and is no node, such as a window.
 - **Observers** collect records. When `take_microtask_request` is true, plan a notification. In it, `begin_notify` gives the observers to call, and
-  `take_records` what each is told.
+  `take_records` what each is told: call it unless there are no records. When a program needs an observer no more, `drop_observer` gives it back.
 - **Filters** of traversals: a traversal gives one node at a time as `Step::Filter`, and goes on from your answer until `Step::Done`.
 - **Effects** are the steps that other standards add to a change: a node was inserted, connected, removed, moved or adopted, an attribute or the data changed.
   `take_effects` gives them in the standard's order. They are kept until you take them, so take them now and then even if you need none.
@@ -117,9 +117,23 @@ taken the nodes that they were given out of their parents, as the standard says.
 - **Depth:** a node has at most 256 ancestors.
 - **No limit** on names, text, attributes, listeners, observers, records and effects: they are as many as you make.
 - **Memory:** a node that you no longer need stays until `release_tree`. That releases the whole tree of a root, with its `Attr` nodes, listeners, registrations and
-  iterators. A document stays while nodes of other trees belong to it.
-- **Time:** inserting, removing and cloning go over the subtree, and over every registration of an observer. Finding a listener goes over the targets that have some.
-  `get_element_by_id` looks only at elements whose `id` or `name` has that value. Every other list goes over the whole subtree.
+  iterators, and with a document also its inert one. A document stays while nodes of other trees belong to it, and `release_tree` gives false. An inert one that
+  outlives its document so is the `node_document` of those nodes: release it after them. An observer stays until `drop_observer`, an iterator until
+  `drop_node_iterator` or the end of its root.
+- **Time:** most calls go over the subtree that they are given, and up its ancestors. A change also goes over all registrations of observers, and a removal over
+  all iterators. `get_element_by_id` looks only at elements whose `id` or `name` has that value. Every other list goes over the whole subtree.
+- **Many children:** they are a plain list, so putting a node before the others, or taking the first away, moves the rest along. Taking all children out, or
+  putting a fragment in, moves them once. On one ordinary machine, with 100,000 children:
+
+  | What | Time |
+  |---|---|
+  | `replace_all(None)`; inserting a fragment of them; walking over them by `following` | 21 ms; 22 ms; 3 ms |
+  | Putting each before the first, one by one | 3.1 s |
+  | Taking the first away, one by one | 1.1 s |
+  | `replace_children` with the same children, each of which first leaves its place | 1.3 s |
+  | `normalize` of as many texts in a row | 1.2 s |
+
+  The last four grow with the square of the number.
 
 ## What is proved
 
@@ -144,6 +158,8 @@ events), 4.2 to 4.14 and 7, and section 6. A processing instruction's attributes
 
 - `append` and its like release the fragment that several nodes go through, and no effect names it.
 - `clone_node`, `create_html_document` and `create_xml_document` leave nothing behind if they fail.
+- A clone has its attributes from the start, and no `AttributeChanged` tells of them, where the standard runs the attribute change steps for each. What you do for an
+  attribute, do for those of a clone too: after `clone_node` and `import_node`, or at the `Inserted` of its nodes.
 - `append_attribute` refuses a second attribute of one namespace and local name.
 
 ## What it does not do

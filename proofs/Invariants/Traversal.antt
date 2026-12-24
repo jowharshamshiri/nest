@@ -6,7 +6,7 @@
 from RattleGenerated.Prelude use ThisTarget
 mod Traversal {𝓁} ⦃this_target : ThisTarget⦄ where
 from Rattle.nest.crate.given {𝓁} use
-    traversal-impl-Dom-adjust_pointer-given, traversal-impl-Dom-node_iterator_pre_remove-given, traversal-live_iterators-given
+    traversal-impl-Dom-adjust_pointer-given, traversal-impl-Dom-node_iterator_pre_remove-given
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use length, ⊤, ◌-◌, ◌+◌, ◌<◌, ◌≤◌, ◌≡◌
 
@@ -20,12 +20,6 @@ traversal-impl-Dom-adjust_pointer = record {
 
 abbrev pub traversal-impl-Dom-node_iterator_pre_remove : traversal-impl-Dom-node_iterator_pre_remove-given
 traversal-impl-Dom-node_iterator_pre_remove = record {
-  loop-i = λ now. ⊤;
-  loop-i-measure = λ now. now.count - now.i;
-}
-
-abbrev pub traversal-live_iterators : traversal-live_iterators-given
-traversal-live_iterators = record {
   loop-i = λ now. ⊤;
   loop-i-measure = λ now. now.count - now.i;
 }

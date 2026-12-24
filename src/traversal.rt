@@ -38,22 +38,30 @@ pub struct Pointer {
 
 #[derive(Clone, Drop)]
 struct NodeIterator {
+    id: IteratorId,
     root: NodeId,
     reference: Pointer,
     candidate: Option<Pointer>,
     what_to_show: u32,
-    /// Whether the host still holds it.
-    live: bool,
 }
 
 #[derive(Drop)]
 pub(crate) struct Iterators {
+    /// Those that have not ended, in the order of their ids.
     list: Vec<NodeIterator>,
+    next_id: IteratorId,
+}
+
+impl Iterators {
+    /// Where the iterator is in the list.
+    fn position(&self, id: IteratorId) -> Option<usize> {
+        self.list.binary_search_by_key(&id, |it| it.id).ok()
+    }
 }
 
 impl Iterators {
     pub(crate) fn new() -> Iterators {
-        Iterators { list: Vec::new() }
+        Iterators { list: Vec::new(), next_id: 0 }
     }
 }
 
@@ -87,43 +95,48 @@ impl Dom {
     /// `createNodeIterator(root, whatToShow)`.
     pub fn create_node_iterator(&mut self, root: NodeId, what_to_show: u32) -> Result<IteratorId, Exception> {
         self.node(root)?;
-        let id = self.iterators.list.len();
+        let id = self.iterators.next_id;
+        if id == IteratorId::MAX {
+            return Err(Exception::ResourceLimit);
+        }
+        self.iterators.next_id = id + 1;
         self.iterators.list.push(NodeIterator {
+            id,
             root,
             reference: Pointer { node: root, before: true },
             candidate: None,
             what_to_show,
-            live: true,
         });
         Ok(id)
     }
 
     /// Ends the iterator, which no removal looks at any more.
     pub fn drop_node_iterator(&mut self, iterator: IteratorId) {
-        if let Some(it) = self.iterators.list.get_mut(iterator) {
-            it.live = false;
+        if let Some(at) = self.iterators.position(iterator) {
+            if at < self.iterators.list.len() {
+                self.iterators.list.remove(at);
+            }
         }
     }
 
     /// The iterator's root, reference node, pointerBeforeReferenceNode and whatToShow.
     pub fn node_iterator_state(&self, iterator: IteratorId) -> Result<(NodeId, Pointer, u32), Exception> {
-        match self.iterators.list.get(iterator) {
-            Some(it) if it.live => Ok((it.root, it.reference, it.what_to_show)),
+        let at = self.iterators.position(iterator).ok_or(Exception::Stale)?;
+        match self.iterators.list.get(at) {
+            Some(it) => Ok((it.root, it.reference, it.what_to_show)),
             _ => Err(Exception::Stale),
         }
     }
 
     /// Ends every iterator whose root is released.
     pub(crate) fn end_iterators(&mut self) {
-        for index in 0..self.iterators.list.len() {
-            let root = match self.iterators.list.get(index) {
-                Some(it) if it.live => it.root,
-                _ => continue,
-            };
-            if self.node(root).is_err() {
-                self.drop_node_iterator(index);
+        let mut kept: Vec<NodeIterator> = Vec::new();
+        for it in core::mem::replace(&mut self.iterators.list, Vec::new()) {
+            if self.node(it.root).is_ok() {
+                kept.push(it);
             }
         }
+        self.iterators.list = kept;
     }
 
     /// "Adjust a node pointer" for the removal of `removed`.
@@ -175,7 +188,7 @@ impl Dom {
         while i < count {
             let Some(it) = self.iterators.list.get(i) else { return Err(Exception::Corrupt) };
             let it = it.clone();
-            if it.live && self.node(it.root)?.document == document {
+            if self.node(it.root)?.document == document {
                 let reference = self.adjust_pointer(it.reference, it.root, node)?;
                 let candidate = match it.candidate {
                     Some(c) => Some(self.adjust_pointer(c, it.root, node)?),
@@ -190,10 +203,45 @@ impl Dom {
         Ok(())
     }
 
+    /// The pre-remove steps for every child of `parent`, removed one after another from the first: a pointer in one of them ends up
+    /// before the first node after them all if it is before its node and there is one, and otherwise after `parent`.
+    pub(crate) fn node_iterator_pre_remove_children(&mut self, parent: NodeId) -> Result<(), Exception> {
+        let document = self.node(parent)?.document;
+        for index in 0..self.iterators.list.len() {
+            let Some(it) = self.iterators.list.get(index) else { return Err(Exception::Corrupt) };
+            let it = it.clone();
+            // Nothing changes for a root elsewhere, nor for one within a child.
+            if self.node(it.root)?.document != document || !self.is_inclusive_ancestor(it.root, parent)? {
+                continue;
+            }
+            let after = self.following_skipping_children(parent, it.root)?;
+            let reference = self.adjust_out_of(it.reference, parent, after)?;
+            let candidate = match it.candidate {
+                Some(c) => Some(self.adjust_out_of(c, parent, after)?),
+                None => None,
+            };
+            let Some(entry) = self.iterators.list.get_mut(index) else { return Err(Exception::Corrupt) };
+            entry.reference = reference;
+            entry.candidate = candidate;
+        }
+        Ok(())
+    }
+
+    fn adjust_out_of(&self, pointer: Pointer, parent: NodeId, after: Option<NodeId>) -> Result<Pointer, Exception> {
+        if pointer.node == parent || !self.is_inclusive_ancestor(parent, pointer.node)? {
+            return Ok(pointer);
+        }
+        Ok(match after {
+            Some(node) if pointer.before => Pointer { node, before: true },
+            _ => Pointer { node: parent, before: false },
+        })
+    }
+
     fn iterator_mut(&mut self, iterator: IteratorId) -> Result<&mut NodeIterator, Exception> {
-        match self.iterators.list.get_mut(iterator) {
-            Some(it) if it.live => Ok(it),
-            _ => Err(Exception::Stale),
+        let at = self.iterators.position(iterator).ok_or(Exception::Stale)?;
+        match self.iterators.list.get_mut(at) {
+            Some(it) => Ok(it),
+            None => Err(Exception::Stale),
         }
     }
 
@@ -426,15 +474,8 @@ impl Walk {
 /// Every NodeIterator that has not ended.
 pub fn live_iterators(dom: &Dom) -> Vec<IteratorId> {
     let mut out: Vec<IteratorId> = Vec::new();
-    let count = dom.iterators.list.len();
-    let mut i = 0;
-    while i < count {
-        if let Some(it) = dom.iterators.list.get(i) {
-            if it.live {
-                out.push(i);
-            }
-        }
-        i += 1;
+    for it in &dom.iterators.list {
+        out.push(it.id);
     }
     out
 }

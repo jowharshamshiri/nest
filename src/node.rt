@@ -23,6 +23,8 @@ pub type NodeId = usize;
 pub const MAX_LIVE_NODES: usize = 100000;
 /// How many ancestors a node may have.
 pub const MAX_DEPTH: usize = 256;
+/// How far a child may be from its `place` before the places of all children are set again.
+const MAX_SHIFT: usize = 64;
 
 /// Why a call failed: the DOMExceptions of the DOM Standard, and three failures of the store itself.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -246,8 +248,10 @@ pub struct Node {
     pub kind: Kind,
     pub parent: Option<NodeId>,
     pub children: Vec<NodeId>,
-    /// Where among its parent's children the node was when it was put there: near where it is now (`index`).
+    /// Where among its parent's children the node was at some time: at most `MAX_SHIFT` places from where it is now (`index`).
     pub(crate) place: usize,
+    /// By how many places children were shifted since each child's `place` was right.
+    pub(crate) shifted: usize,
     /// The node document; a document is its own.
     pub document: NodeId,
 }
@@ -483,7 +487,7 @@ impl Dom {
             }
             None => id,
         };
-        self.nodes.push(Node { kind, parent: None, children: Vec::new(), place: 0, document: owner });
+        self.nodes.push(Node { kind, parent: None, children: Vec::new(), place: 0, shifted: 0, document: owner });
         self.live += 1;
         Ok(id)
     }
@@ -615,7 +619,7 @@ impl Dom {
     pub fn index(&self, child: NodeId) -> Result<usize, Exception> {
         let Some(parent) = self.node(child)?.parent else { return Ok(0) };
         let siblings = &self.node(parent)?.children;
-        // From where it was put, outward: what came and went before it since moved it only so far.
+        // From its `place` outward: it is not far.
         let start = self.node(child)?.place.min(siblings.len());
         for away in 0..siblings.len().saturating_add(1) {
             let after = start.saturating_add(away);
@@ -629,6 +633,26 @@ impl Dom {
             }
         }
         Err(Exception::Corrupt)
+    }
+
+    /// Children of `parent` from `from` on are `by` places from where they were: sets their places again if they are too far off by
+    /// now. That goes over all children, but only once for `MAX_SHIFT` changes, each of which moved the list anyway.
+    pub(crate) fn note_shift(&mut self, parent: NodeId, from: usize, by: usize) -> Result<(), Exception> {
+        let node = self.node_mut(parent)?;
+        if from >= node.children.len() {
+            return Ok(());
+        }
+        node.shifted = node.shifted.saturating_add(by);
+        if node.shifted <= MAX_SHIFT {
+            return Ok(());
+        }
+        node.shifted = 0;
+        for index in 0..self.node(parent)?.children.len() {
+            if let Some(&child) = self.node(parent)?.children.get(index) {
+                self.node_mut(child)?.place = index;
+            }
+        }
+        Ok(())
     }
 
     /// Notes or forgets an element by the values of its `id` and `name` attributes.
@@ -728,8 +752,9 @@ impl Dom {
     }
 
     /// Releases the tree of `root`, which the caller needs no more: its nodes, their Attr nodes, their templates' contents, their
-    /// listeners, and the registrations and iterators on them. A document that still owns nodes of another tree stays, and its
-    /// tree with it: false then. InvalidState if `root` is not its own `holder`.
+    /// listeners, and the registrations and iterators on them. With a document goes the inert one of its templates' contents,
+    /// unless a node of another tree belongs to that. A document that still owns nodes of another tree stays, and its tree with
+    /// it: false then. InvalidState if `root` is not its own `holder`.
     pub fn release_tree(&mut self, root: NodeId) -> Result<bool, Exception> {
         if self.node(root)?.is_document() && self.owns_others(root)? {
             return Ok(false);
@@ -744,7 +769,16 @@ impl Dom {
         if self.holder(root)? != root {
             return Err(Exception::InvalidState);
         }
+        let inert = match &self.node(root)?.kind {
+            Kind::Document(data) => data.template_owner,
+            _ => None,
+        };
         self.release_nodes(root)?;
+        if let Some(owner) = inert {
+            if self.node(owner).is_ok() && self.holder(owner)? == owner && !self.owns_others(owner)? {
+                self.release_nodes(owner)?;
+            }
+        }
         self.forget_released();
         Ok(())
     }
@@ -903,15 +937,19 @@ impl Dom {
     /// The inclusive descendants of `root` in tree order.
     pub fn subtree(&self, root: NodeId) -> Result<Vec<NodeId>, Exception> {
         let mut out: Vec<NodeId> = Vec::new();
-        let mut at = Some(root);
+        // What is still to come, the next of it last.
+        let mut work: Vec<NodeId> = Vec::new();
+        work.push(root);
         let mut fuel = self.nodes.len() + 1;
-        while let Some(node) = at {
+        while let Some(node) = work.pop() {
             if fuel == 0 {
                 return Err(Exception::Corrupt);
             }
             fuel -= 1;
             out.push(node);
-            at = self.following(node, root)?;
+            for &child in self.node(node)?.children.iter().rev() {
+                work.push(child);
+            }
         }
         Ok(out)
     }

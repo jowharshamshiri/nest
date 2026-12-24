@@ -97,7 +97,7 @@ mutant insert-itself an_insert_before_a_stranger_changes_nothing mutate.rt '    
 mutant depth depth_limit_is_enforced mutate.rt '> MAX_DEPTH + 1 {' '> MAX_DEPTH + 2 {'
 
 # What a change does and tells.
-mutant insert-connected section_4_2_3_an_insertion_tells_its_steps_in_order mutate.rt '            if self.is_connected(d)? {' '            if true {'
+mutant insert-connected section_4_2_3_an_insertion_tells_its_steps_in_order mutate.rt '        if self.is_connected(parent)? {' '        if true {'
 mutant insert-fragment-record section_4_2_3_an_insertion_tells_its_steps_in_order mutate.rt '            self.queue_tree_record(node, &nodes[..0], &nodes, None, None)?;' ''
 mutant insert-previous section_4_2_3_an_insertion_tells_its_steps_in_order mutate.rt 'self.queue_tree_record(parent, &nodes, &nodes[..0], previous, child)?;' 'self.queue_tree_record(parent, &nodes, &nodes[..0], None, child)?;'
 mutant remove-next section_4_2_3_removing_and_replacing_leave_their_records mutate.rt 'self.queue_tree_record(parent, &removed[..0], &removed, previous, next)?;' 'self.queue_tree_record(parent, &removed[..0], &removed, previous, None)?;'
@@ -118,7 +118,7 @@ mutant adopt-document a_document_is_never_adopted mutate.rt '        if self.nod
             return Err(Exception::NotSupported);' '        if false {
             return Err(Exception::NotSupported);'
 mutant form-parted a_form_owner_goes_when_the_two_part mutate.rt '        if has_form {' '        if false {'
-mutant form-together a_form_owner_goes_when_the_two_part mutate.rt 'if self.node(form).is_err() || !self.is_inclusive_ancestor(tree, form)? {' 'if true {'
+mutant form-together a_form_owner_goes_when_the_two_part mutate.rt 'if self.node(form).is_err() || self.root(form)? != tree {' 'if true {'
 
 mutant replace-late a_change_that_meets_a_limit_changes_nothing mutate.rt '&[child])?;
         self.prepare(node, parent)?;' '&[child])?;'
@@ -179,8 +179,7 @@ mutant observe-filter section_4_3_observers_get_what_they_asked_for observe.rt '
 mutant observe-subtree section_4_3_observers_get_what_they_asked_for observe.rt 'if node != target && !o.subtree {' 'if false {'
 mutant observe-again section_4_3_observers_get_what_they_asked_for observe.rt '                        r.options = options;' '                        let _ = options;'
 mutant observe-order section_4_3_observers_get_what_they_asked_for observe.rt '        pending.sort();' '        pending.reverse();'
-mutant observe-disconnect section_4_3_observers_get_what_they_asked_for observe.rt '        self.observers.observers[observer].records = Vec::new();
-        Ok(())' '        Ok(())'
+mutant observe-disconnect section_4_3_observers_get_what_they_asked_for observe.rt '        self.observer_mut(observer)?.records = Vec::new();' '        self.observer_mut(observer)?;'
 mutant observe-old mutation_records_in_order observe.rt 'kind == RecordKind::CharacterData && o.character_data_old_value' 'false'
 mutant observe-transient mutation_records_in_order observe.rt '            let notified = r.source.is_some() && {' '            let notified = false && {'
 mutant options-old section_4_3_1_options_that_ask_for_nothing_are_refused observe.rt 'if attribute_old_value && !attributes {' 'if false {'
@@ -189,8 +188,8 @@ mutant options-implied section_4_3_1_options_that_ask_for_nothing_are_refused ob
 # Traversal.
 mutant iterator-before section_6_1_an_iterator_follows_removals_both_ways traversal.rt '        if pointer.before {' '        if false {'
 mutant iterator-root section_6_1_an_iterator_follows_removals_both_ways traversal.rt '|| self.is_inclusive_ancestor(removed, root)? {' '|| false {'
-mutant iterator-released an_iterator_ends_with_its_root traversal.rt '            if self.node(root).is_err() {' '            if false {'
-mutant iterator-dropped a_dropped_iterator_is_stale traversal.rt '            Some(it) if it.live => Ok(it),' '            Some(it) => Ok(it),'
+mutant iterator-released an_iterator_ends_with_its_root traversal.rt '            if self.node(it.root).is_ok() {' '            if true {'
+mutant iterator-dropped a_dropped_iterator_is_stale traversal.rt '                self.iterators.list.remove(at);' '                let _ = at;'
 mutant walker-rejected a_walker_sees_through_skipped_nodes_and_never_into_rejected_ones traversal.rt 'if !self.above && answer != FilterResult::Reject {' 'if !self.above {'
 mutant walker-parent a_walker_sees_through_skipped_nodes_and_never_into_rejected_ones traversal.rt '            if self.above && sideways {' '            if false {'
 
@@ -212,6 +211,36 @@ mutant release-listeners releasing_forgets_what_was_on_the_nodes node.rt '      
 mutant release-template-owner releasing_forgets_what_was_on_the_nodes node.rt '            if self.node(owner).is_ok() {' '            if true {'
 mutant sibling-previous section_4_2_6_and_4_2_8_the_methods_of_parents_and_children node.rt 'Ok(if at > 0 && at - 1 < siblings.len() { Some(siblings[at - 1]) } else { None })' 'Ok(if at > 1 && at - 1 < siblings.len() { Some(siblings[at - 1]) } else { None })'
 mutant place random_mutations_keep_the_tree_invariants mutate.rt '            node.parent = Some(parent);' ''
+
+# Many nodes.
+mutant batch-iterators all_children_go_in_one_as_they_go_one_after_another mutate.rt '        self.node_iterator_pre_remove_children(parent)?;
+' ''
+mutant batch-iterator-after all_children_go_in_one_as_they_go_one_after_another traversal.rt '            Some(node) if pointer.before => Pointer { node, before: true },
+' ''
+mutant batch-iterator-candidate all_children_go_in_one_as_they_go_one_after_another traversal.rt 'Some(c) => Some(self.adjust_out_of(c, parent, after)?),' 'Some(c) => Some(c),'
+mutant batch-forms all_children_go_in_one_as_they_go_one_after_another mutate.rt '        self.part_forms(&children, parent)?;
+' ''
+mutant batch-form-tree all_children_go_in_one_as_they_go_one_after_another mutate.rt '|| self.root(form)? != tree {' '{'
+mutant batch-transient all_children_go_in_one_as_they_go_one_after_another mutate.rt '            self.add_transient_observers(c, parent)?;
+' ''
+mutant shift-insert a_child_is_found_near_its_place_whatever_came_before_it mutate.rt '        self.note_shift(parent, place, nodes.len())?;
+' ''
+mutant shift-remove a_child_is_found_near_its_place_whatever_came_before_it mutate.rt '        self.note_shift(parent, at, 1)?;
+' ''
+mutant shift-places a_child_is_found_near_its_place_whatever_came_before_it node.rt '                self.node_mut(child)?.place = index;' '                let _ = child;'
+mutant listener-moved listeners_stay_with_their_targets events.rt '            self.listeners.places.insert(last.0, i);
+' ''
+mutant listener-empty listeners_stay_with_their_targets events.rt '            if list.len() > 0 {
+                return;
+            }
+        }' '            return;
+        }'
+mutant inert-left documents_with_templates_come_and_go node.rt '&& !self.owns_others(owner)? {' '&& false {'
+mutant inert-early documents_with_templates_come_and_go node.rt 'self.holder(owner)? == owner && !self.owns_others(owner)? {' 'self.holder(owner)? == owner {'
+mutant observer-pending observers_and_iterators_are_given_back observe.rt '        self.observers.pending = pending;
+' '        let _ = pending;
+'
+mutant data-after section_4_10_and_4_11_data_is_counted_in_code_units content.rt 'after.get(count..)' 'after.get(0..)'
 
 [ ${#names[@]} -gt 0 ] || { echo "error: no mutant has such a name" >&2; exit 1; }
 status=0

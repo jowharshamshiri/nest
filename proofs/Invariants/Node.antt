@@ -54,6 +54,7 @@ node-impl-Dom-root = record {
 
 abbrev pub node-impl-Dom-subtree : node-impl-Dom-subtree-given
 node-impl-Dom-subtree = record {
-  loop-at = λ now. ⊤;
-  loop-at-measure = λ now. now.fuel;
+  loop-work = λ now. ⊤;
+  loop-work-measure = λ now. now.fuel;
+  loop-child = λ now. ⊤;
 }

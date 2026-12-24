@@ -486,8 +486,13 @@ impl Rng {
 fn check_invariants(dom: &Dom, nodes: &[NodeId]) {
     for &n in nodes {
         let node = dom.node(n).ok().unwrap();
+        let mut place = 0usize;
         for &c in &node.children {
-            assert!(dom.node(c).ok().unwrap().parent == Some(n));
+            let child = dom.node(c).ok().unwrap();
+            assert!(child.parent == Some(n) && dom.index(c) == Ok(place));
+            // What `index` looks from is never far off.
+            assert!(child.place.max(place).saturating_sub(child.place.min(place)) <= 64);
+            place = place.saturating_add(1);
         }
         if let Some(p) = node.parent {
             let siblings = &dom.node(p).ok().unwrap().children;
@@ -1281,6 +1286,11 @@ fn section_4_4_cloning_keeps_what_each_kind_has() {
     let copy = dom.clone_node(script, None, false).ok().unwrap();
     assert!(dom.element(copy).ok().unwrap().script == ScriptState { already_started: true, parser_inserted: false, force_async: true });
     assert!(dom.nonce(copy) == Ok(Some(s(b"n"))));
+    // A copy has its attributes from the start: no effect tells of them.
+    assert!(dom.set_attribute(script, &s(b"src"), s(b"u")).is_ok());
+    let _ = dom.take_effects();
+    let copy = dom.clone_node(script, None, false).ok().unwrap();
+    assert!(dom.attribute_value(copy, b"src") == Ok(Some(s(b"u"))) && dom.take_effects().len() == 0);
     // Every other kind.
     let attr = dom.create_attribute_ns(d, Some(&s(b"urn:x")), &s(b"p:q")).ok().unwrap();
     assert!(dom.set_attr_value(attr, s(b"v")).is_ok());
@@ -1562,6 +1572,10 @@ fn section_4_10_and_4_11_data_is_counted_in_code_units() {
     assert!(dom.replace_data(t, 3, 100, &s(b"xy")).is_ok() && dom.take_effects() == [Effect::DataReplaced(t), Effect::ChildrenChanged(b)]);
     let records = dom.take_records(observer).ok().unwrap();
     assert!(records.len() == 1 && records[0].target == t && records[0].old_value == Some(vec![0x61, 0xD83D, 0xDC0D, 0x62]));
+    // In the middle, and in place of nothing.
+    let middle = text(&mut dom, d, b"abcdef");
+    assert!(dom.replace_data(middle, 2, 2, &s(b"XYZ")).is_ok() && dom.node(middle).ok().unwrap().data() == Some(&s(b"abXYZef")));
+    assert!(dom.replace_data(middle, 0, 0, &s(b"-")).is_ok() && dom.node(middle).ok().unwrap().data() == Some(&s(b"-abXYZef")));
     // splitText(): the new node is there before the data is cut.
     let rest = dom.split_text(t, 1).ok().unwrap();
     assert!(children(&dom, b) == [t, rest] && dom.node(rest).ok().unwrap().data() == Some(&vec![0xD83D, 0xDC0D, 0x78, 0x79]));
@@ -1904,6 +1918,215 @@ fn a_change_that_meets_a_limit_changes_nothing() {
     assert!(dom.adopt_node(around, to) == full && dom.adopt_node(template, to) == full && dom.pre_insert(template, to, None) == full && dom.append_child(around, to) == full);
     assert!(children(&dom, around) == [template] && dom.node_document(template) == Ok(from) && dom.node_document(around) == Ok(from));
     assert!(dom.take_effects().len() == 0);
+}
+
+// ---- Many nodes.
+
+/// A tree to take the children of `parent` from: with forms and their controls, iterators and an observer, all by `seed`.
+#[partial]
+fn grown(seed: u64) -> (Dom, NodeId, Vec<NodeId>, Vec<usize>, usize) {
+    let mut dom = Dom::new();
+    let mut rng = Rng { state: 0x9E3779B97F4A7C15 ^ seed };
+    let d = html_document(&mut dom);
+    let b = body(&dom, d);
+    let mut all = vec![d, b];
+    let mut inner = vec![b];
+    let mut forms: Vec<NodeId> = Vec::new();
+    let observer = watch(&mut dom, b);
+    for _ in 0..30 {
+        let under = at(&inner, rng.below(inner.len()));
+        let is_form = rng.below(4) == 0;
+        let n = element(&mut dom, d, if is_form { b"form" } else { b"input" });
+        put(&mut dom, n, under);
+        if is_form {
+            forms.push(n);
+        }
+        inner.push(n);
+        all.push(n);
+    }
+    for &n in &all {
+        if forms.len() > 0 && rng.below(2) == 0 && dom.element(n).is_ok() {
+            assert!(dom.set_form_owner(n, Some(at(&forms, rng.below(forms.len())))).is_ok());
+        }
+    }
+    let mut iterators: Vec<usize> = Vec::new();
+    for _ in 0..12 {
+        let it = dom.create_node_iterator(at(&all, rng.below(all.len())), SHOW_ALL).ok().unwrap();
+        for _ in 0..rng.below(20) {
+            let _ = iterate(&mut dom, it, rng.below(4) != 0);
+        }
+        if rng.below(2) == 0 {
+            // One that waits for its filter.
+            let _ = dom.iterate(it, true, None);
+        }
+        iterators.push(it);
+    }
+    let parent = at(&inner, rng.below(8));
+    let _ = dom.take_effects();
+    let _ = dom.take_records(observer);
+    (dom, parent, all, iterators, observer)
+}
+
+#[test]
+#[partial]
+fn all_children_go_in_one_as_they_go_one_after_another() {
+    for seed in 1..300 {
+        let (mut one, parent, all, iterators, observer) = grown(seed);
+        let (mut each, _, _, _, _) = grown(seed);
+        assert!(one.replace_all(None, parent).is_ok());
+        for c in children(&each, parent) {
+            assert!(each.remove(c, true).is_ok());
+        }
+        assert!(one.take_effects() == each.take_effects());
+        for &n in &all {
+            assert!(one.parent(n) == each.parent(n) && children(&one, n) == children(&each, n));
+            if let (Ok(a), Ok(b)) = (one.element(n), each.element(n)) {
+                assert!(a.form_owner == b.form_owner);
+            }
+        }
+        check_invariants(&one, &all);
+        for &it in &iterators {
+            assert!(one.node_iterator_state(it) == each.node_iterator_state(it));
+            // The candidate, too: from where each goes on.
+            assert!(one.iterate(it, true, Some((parent, FilterResult::Skip))) == each.iterate(it, true, Some((parent, FilterResult::Skip))));
+        }
+        assert!(one.observed() == each.observed());
+        let _ = one.take_records(observer);
+        for &n in &all {
+            let _ = one.set_attribute_value(n, &s(b"a"), s(b"1"));
+            let _ = each.set_attribute_value(n, &s(b"a"), s(b"1"));
+        }
+        let targets = |dom: &mut Dom| -> Vec<NodeId> { dom.take_records(observer).ok().unwrap().iter().map(|it| it.target).collect() };
+        assert!(targets(&mut one) == targets(&mut each));
+    }
+}
+
+#[test]
+#[partial]
+fn a_child_is_found_near_its_place_whatever_came_before_it() {
+    let mut dom = Dom::new();
+    let d = html_document(&mut dom);
+    let b = body(&dom, d);
+    let mut wanted: Vec<NodeId> = Vec::new();
+    for count in 0..300 {
+        let n = element(&mut dom, d, b"p");
+        let before = dom.first_child(b).ok().unwrap();
+        if count % 3 == 0 {
+            // Two in a fragment, before the first.
+            let m = element(&mut dom, d, b"i");
+            let f = dom.create_fragment(d).ok().unwrap();
+            put(&mut dom, n, f);
+            put(&mut dom, m, f);
+            assert!(dom.pre_insert(f, b, before).is_ok());
+            wanted.insert(0, m);
+        } else {
+            assert!(dom.pre_insert(n, b, before).is_ok());
+        }
+        wanted.insert(0, n);
+    }
+    assert!(children(&dom, b) == wanted);
+    check_invariants(&dom, &[b]);
+    let mut last = Some(b);
+    for &n in &wanted {
+        last = dom.following(last.unwrap(), b).ok().unwrap();
+        assert!(last == Some(n));
+    }
+    for count in 0..200 {
+        // The first goes away, or behind the last, in turn.
+        let first = wanted.remove(0);
+        if count % 2 == 0 {
+            assert!(dom.pre_remove(first, b).is_ok());
+        } else {
+            assert!(dom.move_before(b, first, None).is_ok());
+            wanted.push(first);
+        }
+    }
+    assert!(children(&dom, b) == wanted);
+    check_invariants(&dom, &[b]);
+}
+
+#[test]
+#[partial]
+fn listeners_stay_with_their_targets() {
+    let mut dom = Dom::new();
+    let mut rng = Rng { state: 77 };
+    let mut wanted: Vec<Vec<u64>> = (0..20).map(|_| Vec::new()).collect();
+    for step in 0..2000 {
+        let host = rng.below(20);
+        let target = Target::Host(host as u64);
+        let of = wanted.get_mut(host).unwrap();
+        match rng.below(5) {
+            0 => {
+                dom.remove_all_event_listeners(target);
+                of.clear();
+            }
+            1 if of.len() > 0 => {
+                let callback = of.remove(0);
+                dom.remove_event_listener(target, &s(b"x"), callback, false);
+            }
+            _ => {
+                assert!(dom.add_event_listener(target, s(b"x"), step, false, None, false, None).is_ok());
+                of.push(step);
+            }
+        }
+        for (host, of) in wanted.iter().enumerate() {
+            let there: Vec<u64> = at_list(&dom, Target::Host(host as u64)).iter().map(|it| it.callback).collect();
+            assert!(there == *of);
+        }
+        // A target without listeners is none of the list.
+        assert!(dom.all_listeners().len() == wanted.iter().filter(|of| of.len() > 0).count());
+    }
+}
+
+#[test]
+#[partial]
+fn documents_with_templates_come_and_go() {
+    let mut dom = Dom::with_limit(10);
+    for _ in 0..50 {
+        let d = dom.create_document(true, b"text/html").ok().unwrap();
+        let template = element(&mut dom, d, b"template");
+        put(&mut dom, template, d);
+        assert!(dom.live() == 4 && dom.release_tree(d) == Ok(true) && dom.live() == 0);
+    }
+    // The inert document stays while a node outside belongs to it, and goes with that by its own number.
+    let d = dom.create_document(true, b"text/html").ok().unwrap();
+    let template = element(&mut dom, d, b"template");
+    put(&mut dom, template, d);
+    let contents = dom.element(template).ok().unwrap().template_contents.unwrap();
+    let loose = element(&mut dom, d, b"p");
+    put(&mut dom, loose, contents);
+    assert!(dom.remove_self(loose).is_ok());
+    let inert = dom.node_document(loose).ok().unwrap();
+    assert!(dom.release_tree(d) == Ok(true) && dom.live() == 2 && dom.release_tree(inert) == Ok(false));
+    assert!(dom.release_tree(loose) == Ok(true) && dom.release_tree(inert) == Ok(true) && dom.live() == 0);
+}
+
+#[test]
+#[partial]
+fn observers_and_iterators_are_given_back() {
+    let mut dom = Dom::new();
+    let d = html_document(&mut dom);
+    let b = body(&dom, d);
+    let (one, two, three) = (watch(&mut dom, b), watch(&mut dom, b), watch(&mut dom, b));
+    assert!(dom.replace_all(None, b).is_ok() && dom.set_attribute(b, &s(b"a"), s(b"1")).is_ok());
+    assert!(dom.drop_observer(two).is_ok() && dom.drop_observer(two) == Err(Exception::Stale) && dom.take_records(two).err() == Some(Exception::Stale));
+    assert!(dom.observed() == [(b, one), (b, three)] && dom.begin_notify() == [one, three]);
+    assert!(dom.queued_nodes() == [(one, b), (three, b)] && dom.take_records(three).ok().unwrap().len() == 1);
+    // A number is not given again.
+    let four = dom.create_observer();
+    assert!(four != one && four != two && four != three);
+    let first = dom.create_node_iterator(d, SHOW_ALL).ok().unwrap();
+    let second = dom.create_node_iterator(d, SHOW_ALL).ok().unwrap();
+    dom.drop_node_iterator(first);
+    let third = dom.create_node_iterator(b, SHOW_ALL).ok().unwrap();
+    assert!(crate::traversal::live_iterators(&dom) == [second, third] && third != first);
+    assert!(iterate(&mut dom, second, true) == Some(d) && iterate(&mut dom, third, true) == Some(b));
+    // An observer whose node only left the observed tree is notified without a record.
+    let x = element(&mut dom, d, b"p");
+    put(&mut dom, x, b);
+    let _ = dom.take_records(one);
+    let _ = dom.begin_notify();
+    assert!(dom.remove(x, true).is_ok() && dom.begin_notify() == [one, three] && dom.take_records(one).ok().unwrap().len() == 0);
 }
 
 // ---- The README's example.

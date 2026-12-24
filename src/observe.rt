@@ -7,7 +7,7 @@
 //! nodes, its transient registrations, its record queue, and the surrounding agent's pending mutation observers.
 //! "Queue a mutation observer microtask" sets a flag that the host reads with `take_microtask_request`; the
 //! microtask itself ("notify mutation observers") is the host's, which calls `begin_notify` and then, for each
-//! observer it returns, `take_records`.
+//! observer it returns, `take_records`; it calls those that have records.
 
 use crate::name::{self, DomString, Namespace};
 use crate::node::{Dom, Exception, NodeId, MAX_DEPTH};
@@ -74,13 +74,16 @@ struct Registration {
 
 #[derive(Clone, Drop)]
 struct Observer {
+    id: ObserverId,
     records: Vec<Record>,
 }
 
 /// Every observer, registration and pending observer of a store.
 #[derive(Drop)]
 pub(crate) struct Observers {
+    /// Those that were not dropped, in the order of their ids.
     observers: Vec<Observer>,
+    next_id: ObserverId,
     registrations: Vec<Registration>,
     pending: Vec<ObserverId>,
     microtask: bool,
@@ -90,7 +93,7 @@ pub(crate) struct Observers {
 
 impl Observers {
     pub(crate) fn new() -> Observers {
-        Observers { observers: Vec::new(), registrations: Vec::new(), pending: Vec::new(), microtask: false, queued: false }
+        Observers { observers: Vec::new(), next_id: 0, registrations: Vec::new(), pending: Vec::new(), microtask: false, queued: false }
     }
 }
 
@@ -130,17 +133,48 @@ fn contains(list: &[DomString], item: &[u16]) -> bool {
 impl Dom {
     /// A new MutationObserver.
     pub fn create_observer(&mut self) -> ObserverId {
-        let id = self.observers.observers.len();
-        self.observers.observers.push(Observer { records: Vec::new() });
+        // No program makes so many that this stops.
+        let id = self.observers.next_id;
+        self.observers.next_id = id.saturating_add(1);
+        self.observers.observers.push(Observer { id, records: Vec::new() });
         id
+    }
+
+    /// Gives an observer back that nobody will ask for again: its registrations and records go, and its id is `Stale`.
+    pub fn drop_observer(&mut self, observer: ObserverId) -> Result<(), Exception> {
+        self.disconnect(observer)?;
+        let mut pending: Vec<ObserverId> = Vec::new();
+        for &p in &self.observers.pending {
+            if p != observer {
+                pending.push(p);
+            }
+        }
+        self.observers.pending = pending;
+        if let Some(at) = self.observer_position(observer) {
+            if at < self.observers.observers.len() {
+                self.observers.observers.remove(at);
+            }
+        }
+        Ok(())
+    }
+
+    /// Where the observer is in the list.
+    fn observer_position(&self, id: ObserverId) -> Option<usize> {
+        self.observers.observers.binary_search_by_key(&id, |it| it.id).ok()
+    }
+
+    fn observer_mut(&mut self, id: ObserverId) -> Result<&mut Observer, Exception> {
+        let at = self.observer_position(id).ok_or(Exception::Stale)?;
+        match self.observers.observers.get_mut(at) {
+            Some(found) => Ok(found),
+            None => Err(Exception::Stale),
+        }
     }
 
     /// `observe(target, options)`.
     pub fn observe(&mut self, observer: ObserverId, target: NodeId, init: Init) -> Result<Result<(), TypeError>, Exception> {
         self.node(target)?;
-        if observer >= self.observers.observers.len() {
-            return Err(Exception::Stale);
-        }
+        self.observer_mut(observer)?;
         let mut attributes = init.attributes;
         if (init.attribute_old_value.is_some() || init.attribute_filter.is_some()) && attributes.is_none() {
             attributes = Some(true);
@@ -215,9 +249,7 @@ impl Dom {
 
     /// `disconnect()`.
     pub fn disconnect(&mut self, observer: ObserverId) -> Result<(), Exception> {
-        if observer >= self.observers.observers.len() {
-            return Err(Exception::Stale);
-        }
+        self.observer_mut(observer)?.records = Vec::new();
         let mut kept: Vec<Registration> = Vec::new();
         for r in &self.observers.registrations {
             if r.observer != observer {
@@ -225,7 +257,6 @@ impl Dom {
             }
         }
         self.observers.registrations = kept;
-        self.observers.observers[observer].records = Vec::new();
         Ok(())
     }
 
@@ -255,10 +286,15 @@ impl Dom {
 
     /// Whether an observer has records queued.
     pub fn has_records(&self, observer: ObserverId) -> bool {
-        match self.observers.observers.get(observer) {
+        match self.observer_position(observer).and_then(|at| self.observers.observers.get(at)) {
             Some(found) => found.records.len() > 0,
             None => false,
         }
+    }
+
+    /// Whether there is any registration, so that a change may need a record.
+    pub(crate) fn is_observed(&self) -> bool {
+        self.observers.registrations.len() > 0
     }
 
     /// Whether any observer has records queued.
@@ -274,8 +310,8 @@ impl Dom {
     /// Every node that a queued record names, with the observer that it is queued for.
     pub fn queued_nodes(&self) -> Vec<(ObserverId, NodeId)> {
         let mut out: Vec<(ObserverId, NodeId)> = Vec::new();
-        let mut id: ObserverId = 0;
         for observer in &self.observers.observers {
+            let id = observer.id;
             for record in &observer.records {
                 out.push((id, record.target));
                 for &node in &record.added {
@@ -291,19 +327,13 @@ impl Dom {
                     out.push((id, node));
                 }
             }
-            id = id.saturating_add(1);
         }
         out
     }
 
     /// `takeRecords()`: the record queue, emptied.
     pub fn take_records(&mut self, observer: ObserverId) -> Result<Vec<Record>, Exception> {
-        if observer >= self.observers.observers.len() {
-            return Err(Exception::Stale);
-        }
-        let mut taken: Vec<Record> = Vec::new();
-        core::mem::swap(&mut taken, &mut self.observers.observers[observer].records);
-        Ok(taken)
+        Ok(core::mem::replace(&mut self.observer_mut(observer)?.records, Vec::new()))
     }
 
     /// Whether a mutation observer microtask was queued since the last call: the host queues one if so.
@@ -314,8 +344,9 @@ impl Dom {
         asked
     }
 
-    /// The start of "notify mutation observers": the pending observers, in order, emptied; each one's transient
-    /// registrations are removed. The host then takes each one's records and invokes its callback.
+    /// The start of "notify mutation observers": the pending observers, in order, emptied; each one's transient registrations are
+    /// removed. The host then takes each one's records, and invokes its callback unless there are none: an observer whose nodes were
+    /// only taken out of an observed tree is among the pending without a record.
     pub fn begin_notify(&mut self) -> Vec<ObserverId> {
         self.observers.queued = false;
         let mut pending: Vec<ObserverId> = Vec::new();
@@ -491,9 +522,9 @@ impl Dom {
                 },
                 old_value: mapped,
             };
-            match self.observers.observers.get_mut(observer) {
-                Some(o) => o.records.push(record),
-                None => return Err(Exception::Corrupt),
+            match self.observer_mut(observer) {
+                Ok(o) => o.records.push(record),
+                Err(_) => return Err(Exception::Corrupt),
             }
             self.mark_pending(observer);
         }
