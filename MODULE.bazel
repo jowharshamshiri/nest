@@ -3,9 +3,9 @@
 
 module(name = "can.nest")
 
-bazel_dep(name = "rattle", version = "0.3.58")
+bazel_dep(name = "rattle", version = "0.27.376")
 local_path_override(
     module_name = "rattle",
     path = ".rack/toolchain/rattle",
 )
-# rack-generated sha256:5744028cfe425cf1c73c4dd1dc3da850abcf9c1e1c958b8e7c3b2cd68e5692bb
+# rack-generated sha256:104fae90d62f2a23c12ebee6506e37e45dd1ca2b946bca1570a4a4fffffe61c8

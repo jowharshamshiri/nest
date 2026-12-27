@@ -31,7 +31,7 @@
 //! Every function ends, does not panic and stays in bounds, whatever it is given. That the tree is as the DOM Standard says is
 //! tested, and not proved.
 
-#![targets("x86_64-linux")]
+#![targets("x86_64-linux", "aarch64-macos")]
 #![total]
 
 pub mod api;
