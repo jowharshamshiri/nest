@@ -4,4 +4,11 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
+from Rattle.core.specs.Lemmas.Traits.Cmp use list_equal, nat_total, ties
+from Rattle.nest.crate.needs use name-impl-PartialEq-for-Url-eq-returns-goal
+
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+-- Two that share their text are equal, since a text equals itself.
+pub name-impl-PartialEq-for-Url-eq-returns {𝓁} : name-impl-PartialEq-for-Url-eq-returns-goal {𝓁}
+name-impl-PartialEq-for-Url-eq-returns known = grind ((list_equal (ties nat_total)).refl known.args.self.now.field-0)

@@ -1,0 +1,15 @@
+-- Copyright 2026 The nest contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+use Rattle.nest.crate.impls as impls
+use Rattle.core.specs.Lemmas.Traits.Cmp as laws
+use Rattle.core.specs.Lemmas.Traits.PartialCmp as partial_laws
+use Rattle.core.specs.Traits.Cmp as cmp
+from Rattle.nest.types use name-Url
+
+pub name-impl-PartialEq-for-Url-laws : cmp.IsPartialEquivalence impls.name-impl-PartialEq-for-Url-eq
+name-impl-PartialEq-for-Url-laws =
+  partial_laws.equal_on (λ (it : name-Url). it.field-0) (partial_laws.list_equal (partial_laws.of_ties laws.nat_total))
+
+pub name-impl-Eq-for-Url-laws : cmp.IsEquivalence impls.name-impl-PartialEq-for-Url-eq
+name-impl-Eq-for-Url-laws = laws.equal_on (λ (it : name-Url). it.field-0) (laws.list_equal (laws.ties laws.nat_total))

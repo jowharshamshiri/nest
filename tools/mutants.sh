@@ -30,12 +30,12 @@ copy() {
 
 # mutant NAME TEST FILE OLD NEW: OLD must be in FILE exactly once.
 mutant() {
-  local name=$1 test=$2 file=$3 old=$4 new=$5 source rest
+  local name=$1 test=$2 file=$3 old=$4 new=$5 source none
   source=$(cat "$root/src/$file"; echo .)
   source=${source%.}
-  rest=${source#*"$old"}
-  [ "$rest" != "$source" ] || { echo "error: $name: $file has no such text" >&2; exit 1; }
-  [ "${rest#*"$old"}" = "$rest" ] || { echo "error: $name: $file has that text more than once" >&2; exit 1; }
+  none=${source//"$old"/}
+  [ "$none" != "$source" ] || { echo "error: $name: $file has no such text" >&2; exit 1; }
+  [ ${#none} = $((${#source} - ${#old})) ] || { echo "error: $name: $file has that text more than once" >&2; exit 1; }
   grep -F "fn $test()" "$root/src/tests.rt" > /dev/null || { echo "error: $name: there is no test $test" >&2; exit 1; }
   [ "$only" = "  " ] || [[ $only == *" $name "* ]] || return 0
   names+=("$name")
@@ -52,6 +52,18 @@ mutant names-element section_1_4_names_are_checked name.rt 'if !(first == 0x3A |
 mutant names-attribute section_1_4_names_are_checked name.rt 'u == 0x2F || u == 0x3D || u == 0x3E' 'u == 0x2F || u == 0x3E'
 mutant names-xmlns section_1_4_names_are_checked name.rt 'if ns == Namespace::Xmlns && !qualified_is_xmlns && !prefix_is_xmlns {' 'if false {'
 mutant names-prefix section_1_4_names_are_checked name.rt 'if prefix.is_some() && ns.is_none() {' 'if false {'
+
+# The names of namespaces.
+mutant namespace-element a_namespaces_name_is_kept_once_whoever_gives_it node.rt '        let namespace = self.own_namespace(namespace);
+        let id = self.add(Kind::Element' '        let id = self.add(Kind::Element'
+mutant namespace-attribute a_namespaces_name_is_kept_once_whoever_gives_it content.rt '        let mut attribute = attribute;
+        attribute.namespace = self.own_namespace(attribute.namespace);' ''
+mutant namespace-attr a_namespaces_name_is_kept_once_whoever_gives_it node.rt '        let namespace = self.own_namespace(namespace);
+        self.add(Kind::Attr' '        self.add(Kind::Attr'
+mutant namespace-text namespaces_are_the_same_by_their_text name.rt 'Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0' 'Arc::ptr_eq(&self.0, &other.0)'
+mutant namespace-kept names_of_namespaces_go_and_their_sweeps_cost_no_more_than_adding_them name.rt 'Arc::strong_count(name) > 1' 'true'
+mutant namespace-swept names_of_namespaces_go_and_their_sweeps_cost_no_more_than_adding_them name.rt 'held.taken.saturating_mul(2).max(LEAST_SWEEP)' 'held.taken'
+mutant namespace-gone names_of_namespaces_go_and_their_sweeps_cost_no_more_than_adding_them name.rt 'Arc::strong_count(name) > 1' 'false'
 
 # Listeners and dispatch.
 mutant listener-capture section_2_7_listeners_are_kept_apart_by_type_callback_and_capture events.rt 'Some(t) => same(&l.event_type, t) && l.callback == callback && l.capture == capture,' 'Some(t) => same(&l.event_type, t) && l.callback == callback,'
@@ -170,6 +182,15 @@ mutant note-kept a_note_is_of_an_attributes_value content.rt 'core::mem::swap(&m
 mutant note-cloned a_note_is_of_an_attributes_value content.rt '                    own.note = a.note;' ''
 mutant attribute-twice section_4_9_attributes_by_name_and_by_namespace content.rt 'if self.attribute_index_by_ns(element, &attribute.namespace, &attribute.local)?.is_some() {' 'if false {'
 mutant attribute-planted section_4_9_attributes_by_name_and_by_namespace content.rt '        own.node = None;' ''
+mutant attributes-twice attributes_given_at_once_are_as_those_given_one_after_another content.rt '        if last == Some(name) {' '        if false {'
+mutant attributes-there attributes_given_at_once_are_as_those_given_one_after_another content.rt 'if !all_differ(&self.element(element)?.attributes, &given) {' 'if !all_differ(&[], &given) {'
+mutant attributes-own attributes_given_at_once_are_as_those_given_one_after_another content.rt '            attribute.namespace = self.own_namespace(attribute.namespace);
+            attribute.node = None;' '            attribute.node = None;'
+mutant attributes-planted attributes_given_at_once_are_as_those_given_one_after_another content.rt '            attribute.node = None;
+            given' '            given'
+mutant attributes-square attributes_given_at_once_take_time_that_grows_with_their_number content.rt '        for attribute in given {
+            self.append_valid(element, attribute)?;' '        for attribute in given {
+            self.append_attribute(element, attribute)?;'
 mutant attr-replaced section_4_9_an_attr_takes_the_place_of_another attr.rt '                *value = name::copy(&attribute.value);' ''
 mutant nonce-changed a_nonce_can_be_hidden attr.rt 'if namespace.is_none() && name::is(local, b"nonce") {' 'if false {'
 mutant form-kind a_form_owner_is_a_form content.rt 'if !self.node(owner)?.is_html_element(b"form") {' 'if false {'

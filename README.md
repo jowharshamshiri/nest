@@ -47,23 +47,23 @@ fn click(dom: &mut Dom, node: NodeId) -> Result<Vec<u64>, Exception> {
 
 ## Interface
 
-`dom` is a `nest::node::Dom`. Methods have the names of the DOM's, in snake case; the source says of each what it does and which part of the standard
-it is.
+Nearly all calls are methods of `nest::node::Dom`. They have the names of the DOM's, in snake case; the source says of each what it does and which part of
+the standard it is. [Every call](#every-call) lists them with their arguments.
 
 | Module | What it holds |
 |---|---|
-| `node` | `Dom::{new, with_limit, live, capacity, node, element, document_data}`; `Node`, `Kind`, `Element`, `Attribute`, `Document`, `Mode`, `Exception`; `create_document`, `create_element`, `create_text`, `create_cdata`, `create_comment`, `create_processing_instruction`, `create_doctype`, `create_attr`, `create_fragment`; `parent`, `children`, `first_child`, `last_child`, `previous_sibling`, `next_sibling`, `first_element_child`, `document_element`, `doctype`, `node_document`, `index`, `root`, `holder`, `depth`, `height`, `following`, `following_skipping_children`, `preceding`, `subtree`, `is_connected`, `is_inclusive_ancestor`; `set_mode`, `set_content_type`, `set_inert`; `release_tree`, `release_whole` |
-| `api` | The checked makers: `create_element_checked`, `create_element_ns`, `create_attribute`, `create_attribute_ns`, `create_processing_instruction_checked`, `create_document_type`, `create_html_document`, `create_xml_document`, `import_node`. `append`, `prepend`, `replace_children`, `before`, `after`, `replace_with`, `remove_self`, `insert_adjacent`, `insert_adjacent_text`, which take a list of `NodeOrString` or one node |
-| `mutate` | `append_child`, `pre_insert` (insertBefore), `pre_remove` (removeChild), `replace` (replaceChild), `replace_all`, `move_before`, `adopt_node`; `insert`, `remove` and `adopt`, the algorithms below them; `Effect` and `take_effects` |
-| `content` | `get_attribute`, `set_attribute`, `remove_attribute`, `toggle_attribute`, `has_attribute`, those with `_ns`, `attribute_value`, `attribute_names`, `append_attribute`; `replace_data`, `substring_data`, `set_data`, `split_text`, `length`; `text_content`, `set_text_content`, `normalize`, `clone_node`; what HTML keeps with an element; `set_attribute_note` |
-| `attr` | `Attr` nodes: `get_attribute_node`, `set_attribute_node`, `remove_attribute_node`, `attr_fields`, `set_attr_value` |
-| `query` | `get_element_by_id`, `elements_by_tag_name`, `elements_by_tag_name_ns`, `elements_by_class_name`, `element_children`, `parent_element`, `contains`, `compare_document_position`, `is_equal_node`, `lookup_prefix`, `lookup_namespace_uri`; `query_selector`, `query_selector_all` and `closest` over your `Matcher` |
-| `tokens` | `token_add`, `token_remove`, `token_toggle`, `token_replace`, `token_contains`, `token_set` on any attribute, as `classList` is on `class`; `dataset`, `dataset_set`, `dataset_delete` |
-| `pi` | The attributes of a processing instruction: `pi_get_attribute`, `pi_set_attribute` and the like |
-| `traversal` | NodeIterator: `create_node_iterator`, `iterate`, `drop_node_iterator`. TreeWalker: `Walker`, `Walk`, `Motion` |
-| `events` | `add_event_listener`, `remove_event_listener`, `Event`, `Target`, `Dispatch` |
-| `observe` | `create_observer`, `observe`, `take_records`, `disconnect`, `drop_observer`, `take_microtask_request`, `begin_notify`, `Record` |
-| `name` | `DomString`, `Namespace` and its URLs, `ascii`, the checks of names, `validate_and_extract` |
+| [`node`](#node) | The store and its nodes: the plain makers, the ways around a tree, releasing |
+| [`api`](#api) | The makers that check names, and `append`, `before`, `replace_with` and the like |
+| [`mutate`](#mutate) | `append_child`, `pre_insert` (insertBefore), `pre_remove` (removeChild), `replace` (replaceChild), `adopt_node`, and the effects of changes |
+| [`content`](#content) | Attributes, text, cloning, and what HTML keeps with an element |
+| [`attr`](#attr) | `Attr` nodes |
+| [`query`](#query) | Finding and comparing nodes, and selectors by your `Matcher` |
+| [`tokens`](#tokens) | `classList` and its like, and `dataset` |
+| [`pi`](#pi) | The attributes of a processing instruction |
+| [`traversal`](#traversal) | NodeIterator and TreeWalker |
+| [`events`](#events) | Listeners and dispatch |
+| [`observe`](#observe) | Mutation observers |
+| [`name`](#name) | Text, namespaces and names |
 
 ## How it works with your program
 
@@ -80,8 +80,13 @@ nest calls no code of yours but a `Matcher` and the filter of `elements_named`, 
 **Text is UTF-16,** `Vec<u16>`, since the standard counts offsets in its units and allows half of a surrogate pair. `name::ascii` makes it of ASCII bytes; for
 the rest there are `str::encode_utf16` and `String::from_utf16`.
 
-**Parsers** have `create_element`, `append_attribute`, `insert` and `children_parsed`, which take names and orders as they come, as an HTML or XML parser needs.
-`insert` still refuses what would not be a tree.
+**Parsers** have `create_element`, `append_attributes`, `insert` and `children_parsed`, which take names and orders as they come, as an HTML or XML parser needs.
+`insert` still refuses what would not be a tree, and `append_attributes` two attributes of one namespace and local name. It takes all of an element's attributes
+at once, in time that grows with `n log n`, where `append_attribute` goes over those that are there each time.
+
+**A namespace's URL is kept once in a store,** however many elements and attributes are in it and whoever gave it. `Namespace::Other` holds a `Url`, which is read by
+`as_slice()` and which `Namespace::from_url` alone makes. A program that makes many nodes in one namespace gets it from `dom.namespace(url)` once and clones it: the
+URL is then not read again. One that nothing uses any more goes when as much has been added as was there, so for a while a store has up to twice what it needs.
 
 **HTML's own state.** A few facts about an element have to be right as soon as a change is done, so nest keeps them:
 
@@ -115,7 +120,7 @@ taken the nodes that they were given out of their parents, as the standard says.
 - **Nodes:** 100,000 that are not released, or as many as `Dom::with_limit` says. An `Attr` and a template's contents count, and each document with templates
   has a second, inert document for those contents.
 - **Depth:** a node has at most 256 ancestors.
-- **No limit** on names, text, attributes, listeners, observers, records and effects: they are as many as you make.
+- **No limit** on names, the URLs of namespaces, text, attributes, listeners, observers, records and effects: they are as many as you make.
 - **Memory:** a node that you no longer need stays until `release_tree`. That releases the whole tree of a root, with its `Attr` nodes, listeners, registrations and
   iterators, and with a document also its inert one. A document stays while nodes of other trees belong to it, and `release_tree` gives false. An inert one that
   outlives its document so is the `node_document` of those nodes: release it after them. An observer stays until `drop_observer`, an iterator until
@@ -144,6 +149,7 @@ taken the nodes that they were given out of their parents, as the standard says.
 **Only tested:**
 
 - That the rules are the DOM Standard's: a test or more for each section, named by its number.
+- That a namespace's URL is kept once, and that attributes which are given at once are checked against each other.
 - That the links agree: a child's parent has that child once, no node is its own ancestor, and all nodes of a tree have its document. Random changes are made, and
   this is checked after each. A walk that found it broken would end and give `Corrupt`.
 
@@ -160,7 +166,373 @@ events), 4.2 to 4.14 and 7, and section 6. A processing instruction's attributes
 - `clone_node`, `create_html_document` and `create_xml_document` leave nothing behind if they fail.
 - A clone has its attributes from the start, and no `AttributeChanged` tells of them, where the standard runs the attribute change steps for each. What you do for an
   attribute, do for those of a clone too: after `clone_node` and `import_node`, or at the `Inserted` of its nodes.
-- `append_attribute` refuses a second attribute of one namespace and local name.
+- `append_attribute` and `append_attributes` refuse a second attribute of one namespace and local name.
+
+## Every call
+
+### `node`
+
+The store, its nodes, the plain makers, and the ways around a tree. `NodeId` is a `usize`.
+
+```rattle
+impl Exception {
+    pub fn name(self) -> Option<&'static str>;
+}
+impl Attribute {
+    pub fn node(&self) -> Option<NodeId>;
+    pub fn note(&self) -> Option<&[u16]>;
+    pub fn new(namespace: Namespace, prefix: Option<DomString>, local: DomString, value: DomString) -> Attribute;
+    pub fn qualified_name(&self) -> DomString;
+}
+impl ScriptState {
+    pub fn new() -> ScriptState;
+}
+impl Element {
+    pub fn is_html(&self, local: &[u8]) -> bool;
+    pub fn is_script(&self) -> bool;
+    pub fn qualified_name(&self) -> DomString;
+}
+impl Node {
+    pub fn node_type(&self) -> u16;
+    pub fn is_element(&self) -> bool;
+    pub fn is_text(&self) -> bool;
+    pub fn is_document(&self) -> bool;
+    pub fn is_doctype(&self) -> bool;
+    pub fn is_attr(&self) -> bool;
+    pub fn is_fragment(&self) -> bool;
+    pub fn is_character_data(&self) -> bool;
+    pub fn element(&self) -> Option<&Element>;
+    pub fn data(&self) -> Option<&DomString>;
+    pub fn is_html_element(&self, local: &[u8]) -> bool;
+}
+impl Dom {
+    pub fn new() -> Dom;
+    pub fn with_limit(nodes: usize) -> Dom;
+    pub fn namespace(&mut self, url: &[u16]) -> Namespace;
+    pub fn capacity(&self) -> usize;
+    pub fn live(&self) -> usize;
+    pub fn node(&self, id: NodeId) -> Result<&Node, Exception>;
+    pub fn element(&self, id: NodeId) -> Result<&Element, Exception>;
+    pub fn document_data(&self, id: NodeId) -> Result<&Document, Exception>;
+    pub fn set_mode(&mut self, document: NodeId, mode: Mode) -> Result<(), Exception>;
+    pub fn set_content_type(&mut self, document: NodeId, content_type: &[u8]) -> Result<(), Exception>;
+    pub fn set_inert(&mut self, document: NodeId, inert: bool) -> Result<(), Exception>;
+    pub fn create_document(&mut self, html: bool, content_type: &[u8]) -> Result<NodeId, Exception>;
+    pub fn create_element(&mut self, document: NodeId, namespace: Namespace, prefix: Option<DomString>, local: DomString) -> Result<NodeId, Exception>;
+    pub fn template_contents_owner(&mut self, document: NodeId) -> Result<NodeId, Exception>;
+    pub fn create_text(&mut self, document: NodeId, data: DomString) -> Result<NodeId, Exception>;
+    pub fn create_cdata(&mut self, document: NodeId, data: DomString) -> Result<NodeId, Exception>;
+    pub fn create_comment(&mut self, document: NodeId, data: DomString) -> Result<NodeId, Exception>;
+    pub fn create_processing_instruction(&mut self, document: NodeId, target: DomString, data: DomString) -> Result<NodeId, Exception>;
+    pub fn create_doctype(&mut self, document: NodeId, name: DomString, public_id: DomString, system_id: DomString) -> Result<NodeId, Exception>;
+    pub fn create_attr(&mut self, document: NodeId, namespace: Namespace, prefix: Option<DomString>, local: DomString, value: DomString) -> Result<NodeId, Exception>;
+    pub fn create_fragment(&mut self, document: NodeId) -> Result<NodeId, Exception>;
+    pub fn parent(&self, id: NodeId) -> Result<Option<NodeId>, Exception>;
+    pub fn children(&self, id: NodeId) -> Result<&Vec<NodeId>, Exception>;
+    pub fn node_document(&self, id: NodeId) -> Result<NodeId, Exception>;
+    pub fn index(&self, child: NodeId) -> Result<usize, Exception>;
+    pub fn first_child(&self, id: NodeId) -> Result<Option<NodeId>, Exception>;
+    pub fn last_child(&self, id: NodeId) -> Result<Option<NodeId>, Exception>;
+    pub fn previous_sibling(&self, id: NodeId) -> Result<Option<NodeId>, Exception>;
+    pub fn next_sibling(&self, id: NodeId) -> Result<Option<NodeId>, Exception>;
+    pub fn root(&self, id: NodeId) -> Result<NodeId, Exception>;
+    pub fn holder(&self, id: NodeId) -> Result<NodeId, Exception>;
+    pub fn release_tree(&mut self, root: NodeId) -> Result<bool, Exception>;
+    pub fn release_whole(&mut self, root: NodeId) -> Result<(), Exception>;
+    pub fn is_connected(&self, id: NodeId) -> Result<bool, Exception>;
+    pub fn depth(&self, id: NodeId) -> Result<usize, Exception>;
+    pub fn is_inclusive_ancestor(&self, ancestor: NodeId, id: NodeId) -> Result<bool, Exception>;
+    pub fn is_host_including_inclusive_ancestor(&self, ancestor: NodeId, id: NodeId) -> Result<bool, Exception>;
+    pub fn following(&self, id: NodeId, root: NodeId) -> Result<Option<NodeId>, Exception>;
+    pub fn following_skipping_children(&self, id: NodeId, root: NodeId) -> Result<Option<NodeId>, Exception>;
+    pub fn preceding(&self, id: NodeId, root: NodeId) -> Result<Option<NodeId>, Exception>;
+    pub fn subtree(&self, root: NodeId) -> Result<Vec<NodeId>, Exception>;
+    pub fn height(&self, root: NodeId) -> Result<usize, Exception>;
+    pub fn first_element_child(&self, id: NodeId) -> Result<Option<NodeId>, Exception>;
+    pub fn document_element(&self, document: NodeId) -> Result<Option<NodeId>, Exception>;
+    pub fn doctype(&self, document: NodeId) -> Result<Option<NodeId>, Exception>;
+}
+```
+
+### `api`
+
+The makers that check names, and the DOM's methods that take several nodes. `NodeOrString` is `Node(NodeId)` or `String(DomString)`.
+
+```rattle
+impl Dom {
+    pub fn create_element_checked(&mut self, document: NodeId, local: &[u16]) -> Result<NodeId, Exception>;
+    pub fn create_element_ns(&mut self, document: NodeId, namespace: Option<&[u16]>, qualified: &[u16]) -> Result<NodeId, Exception>;
+    pub fn create_processing_instruction_checked(&mut self, document: NodeId, target: &[u16], data: &[u16]) -> Result<NodeId, Exception>;
+    pub fn create_attribute(&mut self, document: NodeId, local: &[u16]) -> Result<NodeId, Exception>;
+    pub fn create_attribute_ns(&mut self, document: NodeId, namespace: Option<&[u16]>, qualified: &[u16]) -> Result<NodeId, Exception>;
+    pub fn create_document_type(&mut self, document: NodeId, doctype_name: &[u16], public_id: &[u16], system_id: &[u16]) -> Result<NodeId, Exception>;
+    pub fn create_html_document(&mut self, title: Option<&[u16]>) -> Result<NodeId, Exception>;
+    pub fn create_xml_document(&mut self, namespace: Option<&[u16]>, qualified: &[u16], doctype: Option<NodeId>) -> Result<NodeId, Exception>;
+    pub fn import_node(&mut self, document: NodeId, node: NodeId, subtree: bool) -> Result<NodeId, Exception>;
+    pub fn prepend(&mut self, parent: NodeId, nodes: Vec<NodeOrString>) -> Result<(), Exception>;
+    pub fn append(&mut self, parent: NodeId, nodes: Vec<NodeOrString>) -> Result<(), Exception>;
+    pub fn replace_children(&mut self, parent: NodeId, nodes: Vec<NodeOrString>) -> Result<(), Exception>;
+    pub fn before(&mut self, child: NodeId, nodes: Vec<NodeOrString>) -> Result<(), Exception>;
+    pub fn after(&mut self, child: NodeId, nodes: Vec<NodeOrString>) -> Result<(), Exception>;
+    pub fn replace_with(&mut self, child: NodeId, nodes: Vec<NodeOrString>) -> Result<(), Exception>;
+    pub fn remove_self(&mut self, child: NodeId) -> Result<(), Exception>;
+    pub fn insert_adjacent(&mut self, element: NodeId, position: &[u16], node: NodeId) -> Result<Option<NodeId>, Exception>;
+    pub fn insert_adjacent_text(&mut self, element: NodeId, position: &[u16], data: DomString) -> Result<(), Exception>;
+}
+pub fn is_xml_name(text: &[u16]) -> bool;
+```
+
+### `mutate`
+
+Changing the tree. `insert`, `remove` and `adopt` are the algorithms below the others.
+
+```rattle
+impl Dom {
+    pub fn take_effects(&mut self) -> Vec<Effect>;
+    pub fn children_parsed(&mut self, element: NodeId) -> Result<(), Exception>;
+    pub fn ensure_pre_insert_validity(&self, node: NodeId, parent: NodeId, child: Option<NodeId>, exclude: &[NodeId]) -> Result<(), Exception>;
+    pub fn pre_insert(&mut self, node: NodeId, parent: NodeId, child: Option<NodeId>) -> Result<NodeId, Exception>;
+    pub fn append_child(&mut self, node: NodeId, parent: NodeId) -> Result<NodeId, Exception>;
+    pub fn insert(&mut self, node: NodeId, parent: NodeId, child: Option<NodeId>, suppress: bool) -> Result<(), Exception>;
+    pub fn remove(&mut self, node: NodeId, suppress: bool) -> Result<(), Exception>;
+    pub fn pre_remove(&mut self, child: NodeId, parent: NodeId) -> Result<NodeId, Exception>;
+    pub fn replace(&mut self, child: NodeId, node: NodeId, parent: NodeId) -> Result<NodeId, Exception>;
+    pub fn replace_all(&mut self, node: Option<NodeId>, parent: NodeId) -> Result<(), Exception>;
+    pub fn move_before(&mut self, parent: NodeId, node: NodeId, child: Option<NodeId>) -> Result<(), Exception>;
+    pub fn adopt(&mut self, node: NodeId, document: NodeId) -> Result<(), Exception>;
+    pub fn adopt_node(&mut self, node: NodeId, document: NodeId) -> Result<NodeId, Exception>;
+}
+```
+
+### `content`
+
+Attributes, text, cloning, and what HTML keeps with an element.
+
+```rattle
+impl Dom {
+    pub fn is_html_element_in_html_document(&self, element: NodeId) -> Result<bool, Exception>;
+    pub fn attribute_index_by_name(&self, element: NodeId, qualified: &[u16]) -> Result<Option<usize>, Exception>;
+    pub fn attribute_index_by_ns(&self, element: NodeId, namespace: &Namespace, local: &[u16]) -> Result<Option<usize>, Exception>;
+    pub fn get_attribute(&self, element: NodeId, qualified: &[u16]) -> Result<Option<DomString>, Exception>;
+    pub fn get_attribute_ns(&self, element: NodeId, namespace: Option<&[u16]>, local: &[u16]) -> Result<Option<DomString>, Exception>;
+    pub fn attribute_value(&self, element: NodeId, local: &[u8]) -> Result<Option<DomString>, Exception>;
+    pub fn append_attribute(&mut self, element: NodeId, attribute: Attribute) -> Result<(), Exception>;
+    pub fn append_attributes(&mut self, element: NodeId, attributes: Vec<Attribute>) -> Result<(), Exception>;
+    pub fn set_attribute(&mut self, element: NodeId, qualified: &[u16], value: DomString) -> Result<(), Exception>;
+    pub fn set_attribute_value(&mut self, element: NodeId, local: &[u16], value: DomString) -> Result<(), Exception>;
+    pub fn set_attribute_ns(&mut self, element: NodeId, namespace: Option<&[u16]>, qualified: &[u16], value: DomString) -> Result<(), Exception>;
+    pub fn remove_attribute(&mut self, element: NodeId, qualified: &[u16]) -> Result<(), Exception>;
+    pub fn remove_attribute_ns(&mut self, element: NodeId, namespace: Option<&[u16]>, local: &[u16]) -> Result<(), Exception>;
+    pub fn toggle_attribute(&mut self, element: NodeId, qualified: &[u16], force: Option<bool>) -> Result<bool, Exception>;
+    pub fn has_attribute(&self, element: NodeId, qualified: &[u16]) -> Result<bool, Exception>;
+    pub fn attribute_names(&self, element: NodeId) -> Result<Vec<DomString>, Exception>;
+    pub fn length(&self, node: NodeId) -> Result<usize, Exception>;
+    pub fn replace_data(&mut self, node: NodeId, offset: usize, count: usize, data: &[u16]) -> Result<(), Exception>;
+    pub fn substring_data(&self, node: NodeId, offset: usize, count: usize) -> Result<DomString, Exception>;
+    pub fn set_data(&mut self, node: NodeId, data: &[u16]) -> Result<(), Exception>;
+    pub fn split_text(&mut self, node: NodeId, offset: usize) -> Result<NodeId, Exception>;
+    pub fn descendant_text_content(&self, node: NodeId) -> Result<DomString, Exception>;
+    pub fn child_text_content(&self, node: NodeId) -> Result<DomString, Exception>;
+    pub fn text_content(&self, node: NodeId) -> Result<Option<DomString>, Exception>;
+    pub fn string_replace_all(&mut self, text: &[u16], parent: NodeId) -> Result<(), Exception>;
+    pub fn set_text_content(&mut self, node: NodeId, text: &[u16]) -> Result<(), Exception>;
+    pub fn normalize(&mut self, node: NodeId) -> Result<(), Exception>;
+    pub fn clone_node(&mut self, node: NodeId, document: Option<NodeId>, subtree: bool) -> Result<NodeId, Exception>;
+    pub fn mode(&self, document: NodeId) -> Result<Mode, Exception>;
+    pub fn nonce(&self, element: NodeId) -> Result<Option<DomString>, Exception>;
+    pub fn set_nonce(&mut self, element: NodeId, nonce: DomString) -> Result<(), Exception>;
+    pub fn hide_nonce(&mut self, element: NodeId) -> Result<(), Exception>;
+    pub fn set_attribute_note(&mut self, element: NodeId, local: &[u8], note: Option<DomString>) -> Result<(), Exception>;
+    pub fn attribute_note(&self, element: NodeId, local: &[u8]) -> Result<Option<&[u16]>, Exception>;
+    pub fn set_duplicate_attribute(&mut self, element: NodeId) -> Result<(), Exception>;
+    pub fn set_script_state(&mut self, element: NodeId, state: ScriptState) -> Result<(), Exception>;
+    pub fn set_form_owner(&mut self, element: NodeId, form: Option<NodeId>) -> Result<(), Exception>;
+}
+```
+
+### `attr`
+
+`Attr` nodes.
+
+```rattle
+impl Dom {
+    pub fn attr_node(&mut self, element: NodeId, index: usize) -> Result<NodeId, Exception>;
+    pub fn get_attribute_node(&mut self, element: NodeId, qualified: &[u16]) -> Result<Option<NodeId>, Exception>;
+    pub fn get_attribute_node_ns(&mut self, element: NodeId, namespace: Option<&[u16]>, local: &[u16]) -> Result<Option<NodeId>, Exception>;
+    pub fn attr_element(&self, attr: NodeId) -> Result<Option<NodeId>, Exception>;
+    pub fn attr_fields(&self, attr: NodeId) -> Result<Attribute, Exception>;
+    pub fn set_attr_value(&mut self, attr: NodeId, value: DomString) -> Result<(), Exception>;
+    pub fn set_attribute_node(&mut self, element: NodeId, attr: NodeId) -> Result<Option<NodeId>, Exception>;
+    pub fn remove_attribute_node(&mut self, element: NodeId, attr: NodeId) -> Result<NodeId, Exception>;
+}
+```
+
+### `query`
+
+Finding and comparing nodes.
+
+```rattle
+pub trait Matcher {
+    fn matches(&self, dom: &Dom, element: NodeId, scope: Option<NodeId>) -> Result<bool, Exception>;
+}
+impl Dom {
+    pub fn descendant_elements(&self, root: NodeId) -> Result<Vec<NodeId>, Exception>;
+    pub fn get_element_by_id(&self, root: NodeId, id: &[u16]) -> Result<Option<NodeId>, Exception>;
+    pub fn elements_named<F: Fn(&Dom, NodeId) -> Result<bool, Exception> + Drop + Unconditional>(&self, root: NodeId, value: &[u16], counts: F) -> Result<Vec<NodeId>, Exception>;
+    pub fn elements_by_tag_name(&self, root: NodeId, qualified: &[u16]) -> Result<Vec<NodeId>, Exception>;
+    pub fn elements_by_tag_name_ns(&self, root: NodeId, namespace: Option<&[u16]>, local: &[u16]) -> Result<Vec<NodeId>, Exception>;
+    pub fn classes(&self, element: NodeId) -> Result<Vec<DomString>, Exception>;
+    pub fn elements_by_class_name(&self, root: NodeId, class_names: &[u16]) -> Result<Vec<NodeId>, Exception>;
+    pub fn element_children(&self, node: NodeId) -> Result<Vec<NodeId>, Exception>;
+    pub fn last_element_child(&self, node: NodeId) -> Result<Option<NodeId>, Exception>;
+    pub fn previous_element_sibling(&self, node: NodeId) -> Result<Option<NodeId>, Exception>;
+    pub fn next_element_sibling(&self, node: NodeId) -> Result<Option<NodeId>, Exception>;
+    pub fn parent_element(&self, node: NodeId) -> Result<Option<NodeId>, Exception>;
+    pub fn contains(&self, node: NodeId, other: Option<NodeId>) -> Result<bool, Exception>;
+    pub fn compare_document_position(&self, node: NodeId, other: NodeId) -> Result<u16, Exception>;
+    pub fn is_equal_node(&self, a: NodeId, b: NodeId) -> Result<bool, Exception>;
+    pub fn lookup_prefix(&self, node: NodeId, namespace: Option<&[u16]>) -> Result<Option<DomString>, Exception>;
+    pub fn lookup_namespace_uri(&self, node: NodeId, prefix: Option<&[u16]>) -> Result<Option<DomString>, Exception>;
+    pub fn is_default_namespace(&self, node: NodeId, namespace: Option<&[u16]>) -> Result<bool, Exception>;
+    pub fn query_selector<M: Matcher>(&self, root: NodeId, matcher: &M) -> Result<Option<NodeId>, Exception>;
+    pub fn query_selector_all<M: Matcher>(&self, root: NodeId, matcher: &M) -> Result<Vec<NodeId>, Exception>;
+    pub fn closest<M: Matcher>(&self, element: NodeId, matcher: &M) -> Result<Option<NodeId>, Exception>;
+}
+pub fn ordered_set(text: &[u16]) -> Vec<DomString>;
+```
+
+### `tokens`
+
+`classList` and its like on any attribute, and `dataset`.
+
+```rattle
+impl Dom {
+    pub fn token_set(&self, element: NodeId, attribute: &[u8]) -> Result<Vec<DomString>, Exception>;
+    pub fn token_contains(&self, element: NodeId, attribute: &[u8], token: &[u16]) -> Result<bool, Exception>;
+    pub fn token_add(&mut self, element: NodeId, attribute: &[u8], tokens: &[DomString]) -> Result<(), Exception>;
+    pub fn token_remove(&mut self, element: NodeId, attribute: &[u8], tokens: &[DomString]) -> Result<(), Exception>;
+    pub fn token_toggle(&mut self, element: NodeId, attribute: &[u8], token: &[u16], force: Option<bool>) -> Result<bool, Exception>;
+    pub fn token_replace(&mut self, element: NodeId, attribute: &[u8], token: &[u16], new_token: &[u16]) -> Result<bool, Exception>;
+    pub fn dataset(&self, element: NodeId) -> Result<Vec<(DomString, DomString)>, Exception>;
+    pub fn dataset_set(&mut self, element: NodeId, property: &[u16], value: DomString) -> Result<(), Exception>;
+    pub fn dataset_delete(&mut self, element: NodeId, property: &[u16]) -> Result<(), Exception>;
+}
+pub fn serialize(set: &[DomString]) -> DomString;
+pub fn dataset_name(attribute: &[u16]) -> Option<DomString>;
+pub fn dataset_attribute(property: &[u16]) -> Result<DomString, Exception>;
+```
+
+### `pi`
+
+The attributes of a processing instruction.
+
+```rattle
+impl Dom {
+    pub fn pi_get_attribute(&self, pi: NodeId, attribute: &[u16]) -> Result<Option<DomString>, Exception>;
+    pub fn pi_has_attributes(&self, pi: NodeId) -> Result<bool, Exception>;
+    pub fn pi_attribute_names(&self, pi: NodeId) -> Result<Vec<DomString>, Exception>;
+    pub fn pi_set_attribute(&mut self, pi: NodeId, attribute: &[u16], value: DomString) -> Result<(), Exception>;
+    pub fn pi_remove_attribute(&mut self, pi: NodeId, attribute: &[u16]) -> Result<(), Exception>;
+    pub fn pi_toggle_attribute(&mut self, pi: NodeId, attribute: &[u16], force: Option<bool>) -> Result<bool, Exception>;
+}
+pub fn parse_pseudo_attributes(text: &[u16]) -> Option<Vec<(DomString, DomString)>>;
+```
+
+### `traversal`
+
+NodeIterator, and TreeWalker, which is a `Walker` and a `Walk` for each motion.
+
+```rattle
+impl Dom {
+    pub fn create_node_iterator(&mut self, root: NodeId, what_to_show: u32) -> Result<IteratorId, Exception>;
+    pub fn drop_node_iterator(&mut self, iterator: IteratorId);
+    pub fn node_iterator_state(&self, iterator: IteratorId) -> Result<(NodeId, Pointer, u32), Exception>;
+    pub fn iterate(&mut self, iterator: IteratorId, next: bool, answer: Option<(NodeId, FilterResult)>) -> Result<Step, Exception>;
+    pub fn end_iterate(&mut self, iterator: IteratorId) -> Result<(), Exception>;
+}
+impl Walk {
+    pub fn start(dom: &Dom, walker: &Walker, motion: Motion) -> Result<(Walk, Step), Exception>;
+    pub fn next(&mut self, dom: &Dom, walker: &mut Walker, answer: FilterResult) -> Result<Step, Exception>;
+}
+pub fn shows(dom: &Dom, what_to_show: u32, node: NodeId) -> Result<bool, Exception>;
+pub fn live_iterators(dom: &Dom) -> Vec<IteratorId>;
+```
+
+### `events`
+
+Listeners and dispatch.
+
+```rattle
+impl Event {
+    pub fn new(event_type: DomString, bubbles: bool, cancelable: bool, composed: bool, time_stamp: f64) -> Event;
+    pub fn set_canceled(&mut self);
+    pub fn init(&mut self, event_type: DomString, bubbles: bool, cancelable: bool);
+    pub fn composed_path(&self) -> Vec<Target>;
+}
+impl Dom {
+    pub fn default_passive(&self, event_type: &[u16], target: Target, body: Option<NodeId>) -> Result<bool, Exception>;
+    pub fn add_event_listener(&mut self, target: Target, event_type: DomString, callback: u64, capture: bool, passive: Option<bool>, once: bool, body: Option<NodeId>) -> Result<Option<u64>, Exception>;
+    pub fn remove_event_listener(&mut self, target: Target, event_type: &[u16], callback: u64, capture: bool);
+    pub fn remove_listener_by_id(&mut self, target: Target, id: u64);
+    pub fn remove_all_event_listeners(&mut self, target: Target);
+    pub fn all_listeners(&self) -> &Vec<(Target, Vec<Listener>)>;
+}
+impl Dispatch {
+    pub fn start(dom: &Dom, event: &mut Event, target: Target, window: Option<Target>, shown: Option<Target>) -> Result<Dispatch, Exception>;
+    pub fn next(&mut self, dom: &mut Dom, event: &mut Event) -> Option<Listener>;
+}
+```
+
+### `observe`
+
+Mutation observers.
+
+```rattle
+impl Dom {
+    pub fn create_observer(&mut self) -> ObserverId;
+    pub fn drop_observer(&mut self, observer: ObserverId) -> Result<(), Exception>;
+    pub fn observe(&mut self, observer: ObserverId, target: NodeId, init: Init) -> Result<Result<(), TypeError>, Exception>;
+    pub fn disconnect(&mut self, observer: ObserverId) -> Result<(), Exception>;
+    pub fn observed(&self) -> Vec<(NodeId, ObserverId)>;
+    pub fn has_records(&self, observer: ObserverId) -> bool;
+    pub fn has_queued_records(&self) -> bool;
+    pub fn queued_nodes(&self) -> Vec<(ObserverId, NodeId)>;
+    pub fn take_records(&mut self, observer: ObserverId) -> Result<Vec<Record>, Exception>;
+    pub fn take_microtask_request(&mut self) -> bool;
+    pub fn begin_notify(&mut self) -> Vec<ObserverId>;
+}
+```
+
+### `name`
+
+Text and names. `DomString` is a `Vec<u16>`.
+
+```rattle
+impl Url {
+    pub fn as_slice(&self) -> &[u16];
+    pub fn len(&self) -> usize;
+}
+impl Namespace {
+    pub fn from_url(url: &[u16]) -> Namespace;
+    pub fn url(&self) -> Option<DomString>;
+    pub fn is_none(&self) -> bool;
+    pub fn is_html(&self) -> bool;
+}
+pub fn ascii(text: &[u8]) -> DomString;
+pub fn is(text: &[u16], literal: &[u8]) -> bool;
+pub fn lower_unit(unit: u16) -> u16;
+pub fn upper_unit(unit: u16) -> u16;
+pub fn equal_ignoring_ascii_case(a: &[u16], b: &[u16]) -> bool;
+pub fn ascii_lowercase(text: &[u16]) -> DomString;
+pub fn ascii_uppercase(text: &[u16]) -> DomString;
+pub fn is_ascii_whitespace(unit: u16) -> bool;
+pub fn is_valid_namespace_prefix(name: &[u16]) -> bool;
+pub fn is_valid_attribute_local_name(name: &[u16]) -> bool;
+pub fn is_valid_element_local_name(name: &[u16]) -> bool;
+pub fn is_valid_doctype_name(name: &[u16]) -> bool;
+pub fn validate_and_extract(namespace: Option<&[u16]>, qualified: &[u16], context: Context) -> Result<Extracted, NameError>;
+pub fn qualified_name(prefix: &Option<DomString>, local: &[u16]) -> DomString;
+```
 
 ## What it does not do
 

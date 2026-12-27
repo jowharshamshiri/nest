@@ -93,6 +93,8 @@ pub fn change(dom: &mut Dom, page: NodeId, div: NodeId) -> Result<usize, Excepti
 pub fn attributes(dom: &mut Dom, element: NodeId, text: &[u16]) -> Result<bool, Exception> {
     let id = name::ascii(b"id");
     dom.append_attribute(element, Attribute::new(Namespace::None, None, name::ascii(b"lang"), text.to_vec()))?;
+    let namespace = dom.namespace(text);
+    dom.append_attributes(element, vec![Attribute::new(namespace, None, name::ascii(b"at-once"), text.to_vec())])?;
     dom.set_attribute(element, &id, text.to_vec())?;
     dom.set_attribute_value(element, &id, text.to_vec())?;
     dom.set_attribute_ns(element, None, &id, text.to_vec())?;
@@ -317,6 +319,9 @@ pub fn names(text: &[u16]) -> usize {
     let namespace = Namespace::from_url(&name::ascii_lowercase(text));
     if !namespace.is_none() && !namespace.is_html() {
         size = size.saturating_add(namespace.url().map_or(0, |url| url.len()));
+    }
+    if let Namespace::Other(url) = &namespace {
+        size = size.saturating_add(url.len()).saturating_add(url.as_slice().len());
     }
     for &unit in text {
         if name::is_ascii_whitespace(unit) || name::lower_unit(unit) == name::upper_unit(unit) {

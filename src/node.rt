@@ -369,6 +369,8 @@ pub struct Dom {
     pub(crate) effects: Vec<crate::mutate::Effect>,
     /// The elements that were ever in a tree, by the values of their `id` and `name` attributes.
     pub(crate) named: HashMap<DomString, HashSet<NodeId>>,
+    /// The names of the namespaces that its nodes are in. Every node's own is of these.
+    pub(crate) names: name::Names,
     /// The event listeners of every target that has some (events.rt).
     pub(crate) listeners: crate::events::Listeners,
 }
@@ -389,8 +391,33 @@ impl Dom {
             iterators: crate::traversal::Iterators::new(),
             effects: Vec::new(),
             named: HashMap::new(),
+            names: name::Names::new(),
             listeners: crate::events::Listeners::new(),
         }
+    }
+
+    /// The namespace that the URL `url` names, as this store keeps it: `Namespace::from_url(url)`, but its text is the one that the
+    /// store's nodes share. A caller that makes many nodes in it asks once and clones it, and its text is not read again.
+    pub fn namespace(&mut self, url: &[u16]) -> Namespace {
+        self.own_namespace(Namespace::from_url(url))
+    }
+
+    /// `namespace` with the store's own text.
+    pub(crate) fn own_namespace(&mut self, namespace: Namespace) -> Namespace {
+        match namespace {
+            Namespace::Other(url) => Namespace::Other(self.names.own(url)),
+            named => named,
+        }
+    }
+
+    /// `namespace` with the store's own text, if there is one, so that comparing it with a node's reads none.
+    pub(crate) fn known_namespace(&self, namespace: &Namespace) -> Namespace {
+        if let Namespace::Other(url) = namespace {
+            if let Some(own) = self.names.find(url) {
+                return Namespace::Other(own);
+            }
+        }
+        namespace.clone()
     }
 
     /// How many nodes were ever made: more than any id, and than any walk of a tree has steps.
@@ -503,6 +530,7 @@ impl Dom {
         -> Result<NodeId, Exception>
     {
         let is_template = namespace.is_html() && name::is(&local, b"template");
+        let namespace = self.own_namespace(namespace);
         let id = self.add(Kind::Element(Element {
             namespace,
             prefix,
@@ -596,6 +624,7 @@ impl Dom {
     pub fn create_attr(&mut self, document: NodeId, namespace: Namespace, prefix: Option<DomString>, local: DomString, value: DomString)
         -> Result<NodeId, Exception>
     {
+        let namespace = self.own_namespace(namespace);
         self.add(Kind::Attr { namespace, prefix, local, value, element: None }, Some(document))
     }
 

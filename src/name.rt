@@ -6,11 +6,110 @@
 //! A DOMString is a list of UTF-16 code units, `Vec<u16>`, since the standard counts in them: it may hold half of a surrogate pair. Names
 //! compare by code unit; where the standards compare ASCII case-insensitively, only A–Z and a–z fold.
 
+use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
+use std::sync::Arc;
 use std::vec::Vec;
 
 pub type DomString = Vec<u16>;
+
+/// The URL of a namespace that has no case of its own in [`Namespace`]. Copies share the text, and `Namespace::from_url` alone makes one.
+#[derive(Clone, Drop)]
+pub struct Url(Arc<DomString>);
+
+impl Url {
+    pub fn as_slice(&self) -> &[u16] {
+        let text: &DomString = &self.0;
+        text.as_slice()
+    }
+
+    /// Its length in UTF-16 units, which is not 0.
+    pub fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    /// Where the text is, which tells apart those of one store without reading them.
+    pub(crate) fn address(&self) -> usize {
+        Arc::as_ptr(&self.0).addr()
+    }
+}
+
+/// By address first: the text is read only if the two do not share it.
+impl PartialEq for Url {
+    fn eq(&self, other: &Url) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0
+    }
+}
+
+impl Eq for Url {}
+
+/// The names of a store's namespaces, each kept once.
+///
+/// One that nothing else holds goes at a sweep. A sweep goes over all names, and comes only when those that were added since the last
+/// one take as much as all that it left, so it costs no more than adding them did.
+#[derive(Drop)]
+pub(crate) struct Names {
+    /// Ordered and not hashed: std's hasher has a fixed seed, for which names that collide can be chosen.
+    names: BTreeSet<Arc<DomString>>,
+    addresses: BTreeSet<usize>,
+    /// What the names take, and from how much on they are swept.
+    taken: usize,
+    pub(crate) sweep_from: usize,
+}
+
+/// What a name takes beside its units, in units, at least.
+const NAME_COST: usize = 16;
+const LEAST_SWEEP: usize = 4096;
+
+impl Names {
+    pub fn new() -> Names {
+        Names { names: BTreeSet::new(), addresses: BTreeSet::new(), taken: 0, sweep_from: LEAST_SWEEP }
+    }
+
+    pub fn len(&self) -> usize {
+        self.names.len()
+    }
+
+    /// The store's own `url`, if it has it.
+    pub fn find(&self, url: &Url) -> Option<Url> {
+        if self.addresses.contains(&url.address()) {
+            return Some(url.clone());
+        }
+        match self.names.get(&url.0) {
+            Some(own) => Some(Url(own.clone())),
+            None => None,
+        }
+    }
+
+    /// The store's own `url`, which is this one if it had none.
+    pub fn own(&mut self, url: Url) -> Url {
+        if let Some(own) = self.find(&url) {
+            return own;
+        }
+        let cost = url.len().saturating_add(NAME_COST);
+        if self.taken.saturating_add(cost) > self.sweep_from {
+            self.sweep();
+        }
+        self.taken = self.taken.saturating_add(cost);
+        self.addresses.insert(url.address());
+        self.names.insert(url.0.clone());
+        url
+    }
+
+    fn sweep(&mut self) {
+        let mut held = Names::new();
+        for name in self.names.iter() {
+            if Arc::strong_count(name) > 1 {
+                held.addresses.insert(Arc::as_ptr(name).addr());
+                held.names.insert(name.clone());
+                held.taken = held.taken.saturating_add(name.len()).saturating_add(NAME_COST);
+            }
+        }
+        held.sweep_from = held.taken.saturating_mul(2).max(LEAST_SWEEP);
+        *self = held;
+    }
+}
 
 /// A namespace: the six that the standards name, or any other non-empty URL.
 #[derive(Clone, Drop, PartialEq, Eq)]
@@ -23,7 +122,8 @@ pub enum Namespace {
     XLink,
     Xml,
     Xmlns,
-    Other(DomString),
+    /// One of no case above: `from_url` makes it.
+    Other(Url),
 }
 
 pub const HTML_NS: &[u8] = b"http://www.w3.org/1999/xhtml";
@@ -162,7 +262,7 @@ impl Namespace {
         } else if is(url, XMLNS_NS) {
             Namespace::Xmlns
         } else {
-            Namespace::Other(copy(url))
+            Namespace::Other(Url(Arc::new(copy(url))))
         }
     }
 
@@ -176,7 +276,21 @@ impl Namespace {
             Namespace::XLink => Some(ascii(XLINK_NS)),
             Namespace::Xml => Some(ascii(XML_NS)),
             Namespace::Xmlns => Some(ascii(XMLNS_NS)),
-            Namespace::Other(url) => Some(copy(url)),
+            Namespace::Other(url) => Some(copy(url.as_slice())),
+        }
+    }
+
+    /// A number for each case, and where the URL of the last is: two of one store have the same of both only if they are the same.
+    pub(crate) fn order(&self) -> (u8, usize) {
+        match self {
+            Namespace::None => (0, 0),
+            Namespace::Html => (1, 0),
+            Namespace::Svg => (2, 0),
+            Namespace::MathMl => (3, 0),
+            Namespace::XLink => (4, 0),
+            Namespace::Xml => (5, 0),
+            Namespace::Xmlns => (6, 0),
+            Namespace::Other(url) => (7, url.address()),
         }
     }
 

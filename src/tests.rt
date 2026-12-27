@@ -814,7 +814,7 @@ fn section_1_4_names_are_checked() {
     let xmlns = s(name::XMLNS_NS);
     let other = s(b"urn:x");
     let found = name::validate_and_extract(Some(&other), &s(b"p:q:r"), Context::Attribute).ok().unwrap();
-    assert!(found.prefix == Some(s(b"p")) && found.local == s(b"q:r") && found.namespace == Namespace::Other(s(b"urn:x")));
+    assert!(found.prefix == Some(s(b"p")) && found.local == s(b"q:r") && found.namespace == Namespace::from_url(&s(b"urn:x")));
     assert!(name::validate_and_extract(Some(&s(b"")), &s(b"p:q"), Context::Element).err() == Some(NameError::Namespace));
     assert!(name::validate_and_extract(Some(&s(name::XML_NS)), &s(b"xml:a"), Context::Element).is_ok());
     assert!(name::validate_and_extract(Some(&other), &s(b"xmlns:a"), Context::Attribute).err() == Some(NameError::Namespace));
@@ -1505,7 +1505,7 @@ fn section_4_9_attributes_by_name_and_by_namespace() {
     assert!(dom.set_attribute_ns(e, Some(&ns), &s(b"p:q"), s(b"1")).is_ok() && dom.set_attribute_ns(e, Some(&ns), &s(b"r:q"), s(b"2")).is_ok());
     // The second is the first with another value: its prefix stays.
     assert!(dom.attribute_names(e) == Ok(vec![s(b"p:q")]) && dom.get_attribute(e, &s(b"P:Q")) == Ok(Some(s(b"2"))));
-    let namespace = Namespace::Other(ns.clone());
+    let namespace = Namespace::from_url(&ns);
     assert!(dom.take_effects() == [
         Effect::AttributeChanged { element: e, local: local.clone(), namespace: namespace.clone(), old: None, new: Some(s(b"1")) },
         Effect::AttributeChanged { element: e, local: local.clone(), namespace, old: Some(s(b"1")), new: Some(s(b"2")) },
@@ -2127,6 +2127,189 @@ fn observers_and_iterators_are_given_back() {
     let _ = dom.take_records(one);
     let _ = dom.begin_notify();
     assert!(dom.remove(x, true).is_ok() && dom.begin_notify() == [one, three] && dom.take_records(one).ok().unwrap().len() == 0);
+}
+
+// ---- The names of namespaces, and many attributes.
+
+/// Where the text of a namespace's URL is.
+#[partial]
+fn place(namespace: &Namespace) -> usize {
+    match namespace {
+        Namespace::Other(url) => url.as_slice().as_ptr().addr(),
+        _ => panic!("a namespace without a text of its own"),
+    }
+}
+
+/// The places of the texts of the namespaces of an element and its attributes.
+#[partial]
+fn places(dom: &Dom, node: NodeId) -> Vec<usize> {
+    let element = dom.element(node).ok().unwrap();
+    let mut found = vec![place(&element.namespace)];
+    for attribute in &element.attributes {
+        found.push(place(&attribute.namespace));
+    }
+    found
+}
+
+#[test]
+#[partial]
+fn a_namespaces_name_is_kept_once_whoever_gives_it() {
+    let mut dom = Dom::new();
+    let d = html_document(&mut dom);
+    let url = s(b"http://example.com/a/namespace");
+    let mut nodes = Vec::new();
+    // Each has a text of its own when it is given.
+    for i in 0..1000 {
+        let made = if i % 2 == 0 {
+            dom.create_element(d, Namespace::from_url(&url), None, s(b"a")).ok().unwrap()
+        } else {
+            dom.create_element_ns(d, Some(&url), &s(b"p:a")).ok().unwrap()
+        };
+        assert!(dom.append_attribute(made, Attribute::new(Namespace::from_url(&url), None, s(b"b"), s(b"1"))).is_ok());
+        assert!(dom.set_attribute_ns(made, Some(&url), &s(b"p:c"), s(b"2")).is_ok());
+        nodes.push(made);
+    }
+    let first = at(&nodes, 0);
+    let one = at(&places(&dom, first), 0);
+    // An Attr node of an element, one of none, and one that is put in the place of another.
+    let own = dom.get_attribute_node_ns(first, Some(&url), &s(b"b")).ok().unwrap().unwrap();
+    let new = dom.create_attribute_ns(d, Some(&url), &s(b"p:c")).ok().unwrap();
+    assert!(place(&dom.attr_fields(own).ok().unwrap().namespace) == one && place(&dom.attr_fields(new).ok().unwrap().namespace) == one);
+    assert!(dom.set_attribute_node(first, new).is_ok());
+    // Another document of the store, by a copy and by the node itself.
+    let other = dom.create_xml_document(Some(&url), &s(b"root"), None).ok().unwrap();
+    nodes.push(dom.document_element(other).ok().unwrap().unwrap());
+    nodes.push(dom.clone_node(first, None, true).ok().unwrap());
+    nodes.push(dom.import_node(other, first, true).ok().unwrap());
+    assert!(dom.adopt_node(first, other) == Ok(first) && dom.node_document(first) == Ok(other));
+    for &node in &nodes {
+        assert!(places(&dom, node).iter().all(|&found| found == one));
+    }
+    assert!(place(&dom.namespace(&url)) == one && dom.names.len() == 1);
+    // An attribute of another store's element gets this one's text.
+    let mut second = Dom::new();
+    let e = second.create_document(false, b"text/xml").and_then(|d| second.create_element(d, Namespace::from_url(&url), None, s(b"e"))).ok().unwrap();
+    let mut taken = dom.element(first).ok().unwrap().attributes.clone();
+    let last = taken.pop().unwrap();
+    assert!(second.append_attributes(e, taken).is_ok() && second.append_attribute(e, last).is_ok());
+    let there = places(&second, e);
+    assert!(there.len() == 3 && there.iter().all(|&found| found == at(&there, 0)) && at(&there, 0) != one);
+}
+
+#[test]
+#[partial]
+fn namespaces_are_the_same_by_their_text() {
+    let mut dom = Dom::new();
+    let (one, same, other) = (Namespace::from_url(&s(b"urn:x")), Namespace::from_url(&s(b"urn:x")), Namespace::from_url(&s(b"urn:y")));
+    assert!(place(&one) != place(&same) && one == same && one != other && one.url() == Some(s(b"urn:x")));
+    assert!(dom.namespace(&s(b"urn:x")) == one && dom.namespace(&s(b"")) == Namespace::None && dom.namespace(&s(name::SVG_NS)) == Namespace::Svg);
+    let Namespace::Other(url) = one else { panic!("a namespace of no name") };
+    assert!(url.len() == 5 && url.as_slice() == s(b"urn:x").as_slice());
+}
+
+#[test]
+#[partial]
+fn names_of_namespaces_go_and_their_sweeps_cost_no_more_than_adding_them() {
+    let mut dom = Dom::new();
+    let d = dom.create_document(false, b"text/xml").ok().unwrap();
+    let mut kept = Vec::new();
+    for i in 0..1000 {
+        let namespace = dom.namespace(&s(format!("urn:kept:{i}").as_bytes()));
+        kept.push(dom.create_element(d, namespace, None, s(b"a")).ok().unwrap());
+    }
+    assert!(dom.names.len() == 1000);
+    // A program that makes a name and drops it, again and again, beside those thousand. A sweep shows by fewer names or a new bound.
+    let mut looked: usize = 0;
+    let rounds = 5000;
+    for i in 0..rounds {
+        let (before, bound) = (dom.names.len(), dom.names.sweep_from);
+        let namespace = dom.namespace(&s(format!("urn:gone:{i}").as_bytes()));
+        let made = dom.create_element(d, namespace, None, s(b"a")).ok().unwrap();
+        if dom.names.len() <= before || dom.names.sweep_from != bound {
+            looked = looked.saturating_add(before);
+        }
+        assert!(dom.release_tree(made) == Ok(true) && dom.names.len() <= 2200);
+    }
+    assert!(looked > 0 && looked <= 4 * rounds);
+    // Those that were kept are still found, and each has one text.
+    for (i, &node) in kept.iter().enumerate() {
+        let again = dom.namespace(&s(format!("urn:kept:{i}").as_bytes()));
+        assert!(places(&dom, node) == [place(&again)]);
+    }
+}
+
+/// `count` attributes in one namespace whose name has 1,000 units.
+fn numbered_attributes(count: usize) -> Vec<Attribute> {
+    let namespace = Namespace::from_url(&vec![0x61; 1000]);
+    let mut made = Vec::new();
+    for i in 0..count {
+        made.push(Attribute::new(namespace.clone(), None, s(format!("a{i}").as_bytes()), s(b"1")));
+    }
+    made
+}
+
+#[test]
+#[partial]
+fn attributes_given_at_once_are_as_those_given_one_after_another() {
+    let mut dom = Dom::new();
+    let d = html_document(&mut dom);
+    let (one, other) = (element(&mut dom, d, b"p"), element(&mut dom, d, b"p"));
+    let observer = watch(&mut dom, one);
+    let given = [
+        Attribute::new(Namespace::None, None, s(b"id"), s(b"x")),
+        Attribute::new(Namespace::XLink, Some(s(b"xlink")), s(b"id"), s(b"y")),
+        Attribute::new(Namespace::from_url(&s(b"urn:x")), None, s(b"id"), s(b"z")),
+        Attribute::new(Namespace::from_url(&s(b"urn:y")), None, s(b"id"), s(b"z")),
+        Attribute::new(Namespace::None, None, s(b"nonce"), s(b"n")),
+    ];
+    let _ = dom.take_effects();
+    assert!(dom.append_attributes(one, given.to_vec()).is_ok());
+    let effects = dom.take_effects();
+    let records = dom.take_records(observer).ok().unwrap();
+    assert!(records.len() == 5 && effects.len() == 5);
+    for a in given.iter() {
+        assert!(dom.append_attribute(other, a.clone()).is_ok());
+    }
+    for (i, effect) in dom.take_effects().into_iter().enumerate() {
+        let Effect::AttributeChanged { local, namespace, old, new, .. } = effect else { panic!("another effect") };
+        assert!(effects.get(i) == Some(&Effect::AttributeChanged { element: one, local, namespace, old, new }));
+    }
+    assert!(dom.is_equal_node(one, other) == Ok(true) && dom.attribute_names(one) == dom.attribute_names(other));
+    assert!(dom.element(one).ok().unwrap().nonce == Some(s(b"n")));
+    // Two of one namespace and local name, in the list or on the element, whatever their prefixes and texts: nothing is added.
+    let twice = |url: &[u8]| Attribute::new(Namespace::from_url(&s(url)), Some(s(b"p")), s(b"id"), s(b"2"));
+    let fresh = Attribute::new(Namespace::None, None, s(b"fresh"), s(b"3"));
+    for refused in [vec![fresh.clone(), twice(b"urn:y")], vec![twice(b"")], vec![twice(b"urn:new"), fresh.clone(), twice(b"urn:new")]] {
+        assert!(dom.append_attributes(one, refused) == Err(Exception::InvalidState));
+        assert!(dom.element(one).ok().unwrap().attributes.len() == 5 && dom.take_effects().is_empty());
+    }
+    // No Attr of another element comes along.
+    assert!(dom.attr_node(one, 0).is_ok());
+    let taken = at_attribute(&dom, one);
+    let third = element(&mut dom, d, b"p");
+    assert!(taken.node().is_some() && dom.append_attributes(third, vec![taken]).is_ok() && at_attribute(&dom, third).node().is_none());
+    assert!(dom.append_attributes(third, Vec::new()).is_ok() && dom.append_attributes(d, Vec::new()) == Err(Exception::InvalidState));
+}
+
+/// The bound is a time of the same machine at the same moment: one after another, four times as many would take sixteen times as long.
+#[test]
+#[partial]
+#[unconfined]
+fn attributes_given_at_once_take_time_that_grows_with_their_number() {
+    let mut dom = Dom::new();
+    let d = html_document(&mut dom);
+    let (one, other) = (element(&mut dom, d, b"p"), element(&mut dom, d, b"p"));
+    let (many, fewer) = (numbered_attributes(40_000), numbered_attributes(10_000));
+    let start = std::time::Instant::now();
+    assert!(dom.append_attributes(one, many).is_ok());
+    let at_once = start.elapsed();
+    let start = std::time::Instant::now();
+    for attribute in fewer {
+        assert!(dom.append_attribute(other, attribute).is_ok());
+    }
+    let in_turn = start.elapsed();
+    println!("40,000 at once: {} ms; 10,000 one after another: {} ms", at_once.as_millis(), in_turn.as_millis());
+    assert!(dom.element(one).ok().unwrap().attributes.len() == 40_000 && at_once < in_turn);
 }
 
 // ---- The README's example.

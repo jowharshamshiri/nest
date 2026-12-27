@@ -18,6 +18,26 @@ fn replace_units(text: &mut DomString, offset: usize, count: usize, data: &[u16]
     text.extend_from_slice(after.get(count..).unwrap_or(&[]));
 }
 
+/// Whether no two of all these attributes of one store have the same namespace and local name. Namespaces go by their addresses.
+fn all_differ(there: &[Attribute], given: &[Attribute]) -> bool {
+    let mut names: Vec<((u8, usize), &[u16])> = Vec::new();
+    for a in there {
+        names.push((a.namespace.order(), a.local.as_slice()));
+    }
+    for a in given {
+        names.push((a.namespace.order(), a.local.as_slice()));
+    }
+    names.sort_unstable();
+    let mut last: Option<((u8, usize), &[u16])> = None;
+    for &name in &names {
+        if last == Some(name) {
+            return false;
+        }
+        last = Some(name);
+    }
+    true
+}
+
 impl Dom {
     /// Whether the element is in the HTML namespace and its node document is an HTML document.
     pub fn is_html_element_in_html_document(&self, element: NodeId) -> Result<bool, Exception> {
@@ -52,11 +72,12 @@ impl Dom {
 
     /// The index of the attribute with `namespace` and `local` ("get an attribute by namespace and local name").
     pub fn attribute_index_by_ns(&self, element: NodeId, namespace: &Namespace, local: &[u16]) -> Result<Option<usize>, Exception> {
+        let namespace = self.known_namespace(namespace);
         let e = self.element(element)?;
         let mut i = 0;
         while i < e.attributes.len() {
             let a = &e.attributes[i];
-            if a.namespace == *namespace && is_same(&a.local, local) {
+            if a.namespace == namespace && is_same(&a.local, local) {
                 return Ok(Some(i));
             }
             i += 1;
@@ -125,8 +146,29 @@ impl Dom {
         self.append_valid(element, own)
     }
 
+    /// Appends the attributes in their order, for a parser, as `append_attribute` does one after another, but in time that grows with
+    /// `n log n` for the `n` that the element then has. InvalidState if two would be of one namespace and local name: the element is then as it was.
+    pub fn append_attributes(&mut self, element: NodeId, attributes: Vec<Attribute>) -> Result<(), Exception> {
+        self.element(element)?;
+        let mut given: Vec<Attribute> = Vec::new();
+        for mut attribute in attributes {
+            attribute.namespace = self.own_namespace(attribute.namespace);
+            attribute.node = None;
+            given.push(attribute);
+        }
+        if !all_differ(&self.element(element)?.attributes, &given) {
+            return Err(Exception::InvalidState);
+        }
+        for attribute in given {
+            self.append_valid(element, attribute)?;
+        }
+        Ok(())
+    }
+
     /// "Append an attribute" that the element does not have.
     pub(crate) fn append_valid(&mut self, element: NodeId, attribute: Attribute) -> Result<(), Exception> {
+        let mut attribute = attribute;
+        attribute.namespace = self.own_namespace(attribute.namespace);
         let local = name::copy(&attribute.local);
         let namespace = attribute.namespace.clone();
         let value = name::copy(&attribute.value);

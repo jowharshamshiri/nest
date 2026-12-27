@@ -1,0 +1,11 @@
+-- Copyright 2026 The nest contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- When two URLs of namespaces are equal: the same units, wherever they are.
+
+use Rattle.core.specs.Traits.Cmp as cmp
+from Rattle.nest.types use name-Url
+from RattleGenerated.Prelude use Bool
+
+abbrev pub name-impl-PartialEq-for-Url-eq : name-Url → name-Url → Bool
+name-impl-PartialEq-for-Url-eq x y = cmp.list_eq (λ a b. cmp.is_eq (cmp.nat_cmp a b)) x.field-0 y.field-0

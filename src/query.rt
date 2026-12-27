@@ -135,7 +135,7 @@ impl Dom {
             None => false,
         };
         let wanted = match namespace {
-            Some(ns) => Namespace::from_url(ns),
+            Some(ns) => self.known_namespace(&Namespace::from_url(ns)),
             None => Namespace::None,
         };
         let any_local = name::is(local, b"*");
@@ -442,7 +442,7 @@ impl Dom {
         if url.len() == 0 {
             return Ok(None);
         }
-        let ns = Namespace::from_url(url);
+        let ns = self.known_namespace(&Namespace::from_url(url));
         match self.lookup_element(node)? {
             Some(e) => self.locate_prefix(e, &ns),
             None => Ok(None),
