@@ -364,6 +364,22 @@ pub fn is_valid_element_local_name(name: &[u16]) -> bool {
     true
 }
 
+/// The names with a hyphen that SVG and MathML have.
+const RESERVED: [&[u8]; 8] = [
+    b"annotation-xml", b"color-profile", b"font-face", b"font-face-src", b"font-face-uri", b"font-face-format", b"font-face-name", b"missing-glyph",
+];
+
+/// A valid custom element name (HTML Standard §4.13.3): a valid element local name that begins with a lower case letter, has a hyphen and no upper case
+/// letter of ASCII, and is none that SVG or MathML has.
+pub fn is_valid_custom_element_name(name: &[u16]) -> bool {
+    let starts = match name.first() {
+        Some(&first) => first >= 0x61 && first <= 0x7A,
+        None => false,
+    };
+    starts && name.contains(&0x2D) && !name.iter().any(|&u| u >= 0x41 && u <= 0x5A) && is_valid_element_local_name(name)
+        && !RESERVED.iter().any(|reserved| is(name, reserved))
+}
+
 /// A valid doctype name: no ASCII whitespace, NULL or `>`; it may be empty.
 pub fn is_valid_doctype_name(name: &[u16]) -> bool {
     for &u in name {

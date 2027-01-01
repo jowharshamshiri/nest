@@ -22,6 +22,7 @@
 //! | `content` | attributes, character data, textContent, normalize and cloning |
 //! | `attr` | Attr nodes, made on demand for an element's attributes |
 //! | `query` | getElementById, lists of elements, comparing nodes, namespace lookups, selectors of the host's |
+//! | `slots` | shadow roots, what their slots are assigned, and the flat tree |
 //! | `tokens` | token lists such as classList, and dataset |
 //! | `pi` | the attributes of processing instructions |
 //! | `traversal` | NodeIterator and TreeWalker |
@@ -44,6 +45,7 @@ pub mod node;
 pub mod observe;
 pub mod pi;
 pub mod query;
+pub mod slots;
 pub mod tokens;
 pub mod traversal;
 

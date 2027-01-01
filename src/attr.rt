@@ -184,6 +184,9 @@ impl Dom {
             // The attribute change steps of HTML Standard §2.5.6.
             self.element_mut(element)?.nonce = Some(new.clone().unwrap_or(Vec::new()));
         }
+        if namespace.is_none() && old != new {
+            self.slots_renamed(element, local)?;
+        }
         self.effect(Effect::AttributeChanged { element, local: name::copy(local), namespace: namespace.clone(), old, new });
         Ok(())
     }

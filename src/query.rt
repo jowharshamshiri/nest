@@ -430,7 +430,7 @@ impl Dom {
         match &n.kind {
             Kind::Element(_) => Ok(Some(node)),
             Kind::Document(_) => self.document_element(node),
-            Kind::Doctype { .. } | Kind::Fragment { .. } => Ok(None),
+            Kind::Doctype { .. } | Kind::Fragment { .. } | Kind::ShadowRoot(_) => Ok(None),
             Kind::Attr { element, .. } => Ok(*element),
             _ => self.parent_element(node),
         }

@@ -15,6 +15,7 @@ use crate::name::{self, DomString, Namespace};
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
+use std::boxed::Box;
 use std::vec::Vec;
 
 pub type NodeId = usize;
@@ -153,6 +154,13 @@ pub struct Element {
     /// The form owner that an HTML parser set for a form-associated element, which it loses when one of the two is taken out
     /// of the other's tree (HTML Standard §4.10.18.3 "Association of controls and forms").
     pub form_owner: Option<NodeId>,
+    /// Its shadow root, if it is a host (slots.rt).
+    pub shadow_root: Option<NodeId>,
+    /// Its `is` value (DOM Standard §4.9), which is no attribute: a parser or the host sets it (`set_is`). A clone has it too.
+    pub is: Option<Box<DomString>>,
+    /// Whether its custom element state (DOM Standard §4.9) is "custom": the host says so once a constructor made or upgraded it (`set_custom`). A
+    /// clone is not.
+    pub is_custom: bool,
     /// For a `script` element, its flags (HTML Standard §4.12.1.1 "Processing model"). A clone keeps "already started".
     pub script: ScriptState,
     /// [[CryptographicNonce]], None while neither the `nonce` attribute nor the host has set it (HTML Standard §2.5.6 "Nonce attributes"). A clone
@@ -187,6 +195,11 @@ impl Element {
         self.namespace.is_html() && name::is(&self.local, local)
     }
 
+    /// Whether the element is defined, which `:defined` asks: its custom element state is "uncustomized" or "custom".
+    pub fn is_defined(&self) -> bool {
+        self.is_custom || !self.namespace.is_html() || (self.is.is_none() && !name::is_valid_custom_element_name(&self.local))
+    }
+
     /// Whether the element is a `script` element, of HTML or of SVG (SVG 2 §15.10), which run alike.
     pub fn is_script(&self) -> bool {
         name::is(&self.local, b"script") && (self.namespace.is_html() || self.namespace == Namespace::Svg)
@@ -212,6 +225,32 @@ pub struct Document {
     pub template_owner: Option<NodeId>,
 }
 
+/// How a shadow root is attached (ShadowRootInit).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ShadowInit {
+    /// The mode: script may ask the host for an open one.
+    pub is_open: bool,
+    pub delegates_focus: bool,
+    /// Whether the slot assignment is "manual": nodes are assigned by `assign_slot`, and not by their names.
+    pub manual_slots: bool,
+    /// Whether a clone of the host has a copy of it.
+    pub clonable: bool,
+    pub serializable: bool,
+}
+
+/// What only a shadow root has (DOM Standard §4.8).
+#[derive(Clone, Drop)]
+pub struct ShadowRoot {
+    pub host: NodeId,
+    pub init: ShadowInit,
+    /// "Declarative": markup made it, and `attach_shadow` may take it over once.
+    pub declarative: bool,
+    /// "Available to element internals".
+    pub for_internals: bool,
+    /// The slots of its tree in tree order.
+    pub(crate) slots: Vec<NodeId>,
+}
+
 /// What a node is, with what only a node of that kind has.
 #[derive(Clone, Drop)]
 pub enum Kind {
@@ -226,6 +265,8 @@ pub enum Kind {
     ProcessingInstruction { target: DomString, data: DomString, attributes: Vec<(DomString, DomString)> },
     /// A DocumentFragment. `host` is the template element whose contents it is, if any.
     Fragment { host: Option<NodeId> },
+    /// A ShadowRoot: the root of a tree that its host has beside its children.
+    ShadowRoot(ShadowRoot),
     /// An Attr node. While its element has it, the element's attribute holds its value and `value` is unused.
     Attr { namespace: Namespace, prefix: Option<DomString>, local: DomString, value: DomString, element: Option<NodeId> },
     /// A node that the host released: its id stays taken.
@@ -266,7 +307,7 @@ impl Node {
             Kind::Cdata(_) => CDATA_SECTION_NODE,
             Kind::Comment(_) => COMMENT_NODE,
             Kind::ProcessingInstruction { .. } => PROCESSING_INSTRUCTION_NODE,
-            Kind::Fragment { .. } => DOCUMENT_FRAGMENT_NODE,
+            Kind::Fragment { .. } | Kind::ShadowRoot(_) => DOCUMENT_FRAGMENT_NODE,
             Kind::Attr { .. } => ATTRIBUTE_NODE,
             Kind::Released => 0,
         }
@@ -308,6 +349,14 @@ impl Node {
         }
     }
 
+    pub fn is_shadow_root(&self) -> bool {
+        match &self.kind {
+            Kind::ShadowRoot(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Whether it is a fragment that is no shadow root: such a one can be inserted.
     pub fn is_fragment(&self) -> bool {
         match &self.kind {
             Kind::Fragment { .. } => true,
@@ -373,6 +422,8 @@ pub struct Dom {
     pub(crate) names: name::Names,
     /// The event listeners of every target that has some (events.rt).
     pub(crate) listeners: crate::events::Listeners,
+    /// What the slots of shadow trees are assigned (slots.rt).
+    pub(crate) slots: crate::slots::Slots,
 }
 
 impl Dom {
@@ -393,6 +444,7 @@ impl Dom {
             named: HashMap::new(),
             names: name::Names::new(),
             listeners: crate::events::Listeners::new(),
+            slots: crate::slots::Slots::new(),
         }
     }
 
@@ -500,7 +552,7 @@ impl Dom {
     }
 
     /// Adds a node; ResourceLimit once as many are live as may be.
-    fn add(&mut self, kind: Kind, document: Option<NodeId>) -> Result<NodeId, Exception> {
+    pub(crate) fn add(&mut self, kind: Kind, document: Option<NodeId>) -> Result<NodeId, Exception> {
         if self.live >= self.limit {
             return Err(Exception::ResourceLimit);
         }
@@ -538,6 +590,9 @@ impl Dom {
             attributes: Vec::new(),
             template_contents: None,
             form_owner: None,
+            shadow_root: None,
+            is: None,
+            is_custom: false,
             script: ScriptState::new(),
             nonce: None,
             duplicate_attribute: false,
@@ -746,8 +801,8 @@ impl Dom {
         }
     }
 
-    /// The root of the tree that whoever holds `id` can reach: its own, or, where that is an element's Attr or a
-    /// template's contents, the root of the tree of that element.
+    /// The root of the tree that whoever holds `id` can reach: its own, or, where that is an element's Attr, a
+    /// template's contents or a shadow tree, the root of the tree of that element.
     pub fn holder(&self, id: NodeId) -> Result<NodeId, Exception> {
         let mut at = self.root(id)?;
         // Each step goes to an element that was made for another one's tree, so there are no more than nodes.
@@ -755,6 +810,7 @@ impl Dom {
             let above = match &self.node(at)?.kind {
                 Kind::Attr { element: Some(element), .. } => *element,
                 Kind::Fragment { host: Some(host) } => *host,
+                Kind::ShadowRoot(shadow) => shadow.host,
                 _ => return Ok(at),
             };
             at = self.root(above)?;
@@ -781,7 +837,7 @@ impl Dom {
     }
 
     /// Releases the tree of `root`, which the caller needs no more: its nodes, their Attr nodes, their templates' contents, their
-    /// listeners, and the registrations and iterators on them. With a document goes the inert one of its templates' contents,
+    /// shadow trees, their listeners, and the registrations and iterators on them. With a document goes the inert one of its templates' contents,
     /// unless a node of another tree belongs to that. A document that still owns nodes of another tree stays, and its tree with
     /// it: false then. InvalidState if `root` is not its own `holder`.
     pub fn release_tree(&mut self, root: NodeId) -> Result<bool, Exception> {
@@ -830,28 +886,36 @@ impl Dom {
                 if let Some(contents) = element.template_contents {
                     work.push(contents);
                 }
+                if let Some(shadow) = element.shadow_root {
+                    work.push(shadow);
+                }
             }
             node.kind = Kind::Released;
             node.parent = None;
             node.children = Vec::new();
             self.live = self.live.saturating_sub(1);
+            self.slots.forget(id);
             self.remove_all_event_listeners(crate::events::Target::Node(id));
         }
         if work.len() == 0 { Ok(()) } else { Err(Exception::Corrupt) }
     }
 
-    /// Whether the node's root is a document.
+    /// Whether the node's shadow-including root is a document.
     pub fn is_connected(&self, id: NodeId) -> Result<bool, Exception> {
-        let root = self.root(id)?;
+        let root = self.shadow_including_root(id)?;
         Ok(self.node(root)?.is_document())
     }
 
-    /// The number of ancestors of `id`.
+    /// The number of shadow-including ancestors of `id`: a shadow root is one deeper than its host.
     pub fn depth(&self, id: NodeId) -> Result<usize, Exception> {
         let mut at = id;
         let mut depth = 0;
         loop {
-            match self.node(at)?.parent {
+            let next = match self.node(at)?.parent {
+                Some(parent) => Some(parent),
+                None => self.host(at)?,
+            };
+            match next {
                 None => return Ok(depth),
                 Some(p) => {
                     if depth > MAX_DEPTH + 1 {
@@ -886,7 +950,7 @@ impl Dom {
     }
 
     /// The DOM Standard's host-including inclusive ancestor: an inclusive ancestor, or an inclusive ancestor of the
-    /// host of a template's contents that is the root.
+    /// host of a template's contents or of a shadow root that is the root.
     pub fn is_host_including_inclusive_ancestor(&self, ancestor: NodeId, id: NodeId) -> Result<bool, Exception> {
         let mut at = id;
         let mut fuel = 2 * (MAX_DEPTH + 2) + self.nodes.len();
@@ -903,6 +967,7 @@ impl Dom {
                 Some(p) => at = p,
                 None => match &node.kind {
                     Kind::Fragment { host: Some(h) } => at = *h,
+                    Kind::ShadowRoot(shadow) => at = shadow.host,
                     _ => return Ok(false),
                 },
             }
@@ -983,11 +1048,11 @@ impl Dom {
         Ok(out)
     }
 
-    /// The height of the subtree of `root`: 1 for a node without children.
+    /// The height of the subtree of `root`, shadow trees in it included: 1 for a node without children.
     pub fn height(&self, root: NodeId) -> Result<usize, Exception> {
         let base = self.depth(root)?;
         let mut highest = 0;
-        for node in self.subtree(root)? {
+        for node in self.shadow_including_subtree(root)? {
             let d = self.depth(node)?;
             if d >= base {
                 let h = name::sum_capped(d - base, 1);

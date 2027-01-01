@@ -95,6 +95,11 @@ impl Observers {
     pub(crate) fn new() -> Observers {
         Observers { observers: Vec::new(), next_id: 0, registrations: Vec::new(), pending: Vec::new(), microtask: false, queued: false }
     }
+
+    /// "Queue a mutation observer microtask", for what is no record.
+    pub(crate) fn ask_for_microtask(&mut self) {
+        self.microtask = true;
+    }
 }
 
 /// Why `observe` refuses its options: the standard throws a TypeError.
@@ -336,7 +341,7 @@ impl Dom {
         Ok(core::mem::replace(&mut self.observer_mut(observer)?.records, Vec::new()))
     }
 
-    /// Whether a mutation observer microtask was queued since the last call: the host queues one if so.
+    /// Whether a mutation observer microtask was queued since the last call, by a record or by a slot (`take_signaled_slots`): the host queues one if so.
     pub fn take_microtask_request(&mut self) -> bool {
         let asked = self.observers.microtask && !self.observers.queued;
         self.observers.microtask = false;

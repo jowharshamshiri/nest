@@ -151,7 +151,7 @@ impl Dom {
         -> Result<(), Exception>
     {
         let p = self.node(parent)?;
-        if !(p.is_document() || p.is_fragment() || p.is_element()) {
+        if !(p.is_document() || p.is_fragment() || p.is_shadow_root() || p.is_element()) {
             return Err(Exception::HierarchyRequest);
         }
         if self.is_host_including_inclusive_ancestor(node, parent)? {
@@ -271,7 +271,7 @@ impl Dom {
     fn check_kinds(&self, node: NodeId, parent: NodeId) -> Result<(), Exception> {
         let p = self.node(parent)?;
         let n = self.node(node)?;
-        if !(p.is_document() || p.is_fragment() || p.is_element())
+        if !(p.is_document() || p.is_fragment() || p.is_shadow_root() || p.is_element())
             || !(n.is_fragment() || n.is_doctype() || n.is_element() || n.is_character_data())
             || self.is_host_including_inclusive_ancestor(node, parent)?
         {
@@ -302,7 +302,7 @@ impl Dom {
         if self.node(node)?.document == document {
             return Ok(());
         }
-        for d in self.subtree(node)? {
+        for d in self.shadow_including_subtree(node)? {
             if let Kind::Element(element) = &self.node(d)?.kind {
                 if element.template_contents.is_some() {
                     self.template_contents_owner(document)?;
@@ -371,18 +371,19 @@ impl Dom {
             node.parent = Some(parent);
             node.place = place;
             place = place.saturating_add(1);
-            for d in self.subtree(n)? {
+            for d in self.shadow_including_subtree(n)? {
                 self.effect(Effect::Inserted(d));
             }
         }
         self.note_shift(parent, place, nodes.len())?;
+        self.slots_inserted(parent, &nodes, child.is_none())?;
         if !suppress {
             self.queue_tree_record(parent, &nodes, &nodes[..0], previous, child)?;
         }
         self.effect(Effect::ChildrenChanged(parent));
         if self.is_connected(parent)? {
             for &n in &nodes {
-                for d in self.subtree(n)? {
+                for d in self.shadow_including_subtree(n)? {
                     self.effect(Effect::Connected(d));
                 }
             }
@@ -433,8 +434,9 @@ impl Dom {
             self.node_mut(c)?.parent = None;
         }
         self.part_forms(&children, parent)?;
+        self.slots_removed(parent, &children)?;
         for &c in &children {
-            for d in self.subtree(c)? {
+            for d in self.shadow_including_subtree(c)? {
                 self.effect(Effect::Removed { node: d, old_ancestor: parent, subtree: c });
             }
             self.add_transient_observers(c, parent)?;
@@ -458,7 +460,8 @@ impl Dom {
         self.node_mut(node)?.parent = None;
         self.note_shift(parent, at, 1)?;
         self.part_forms(&[node], parent)?;
-        for d in self.subtree(node)? {
+        self.slots_removed(parent, &[node])?;
+        for d in self.shadow_including_subtree(node)? {
             self.effect(Effect::Removed { node: d, old_ancestor: parent, subtree: node });
         }
         self.add_transient_observers(node, parent)?;
@@ -544,10 +547,10 @@ impl Dom {
     /// (the ParentNode mixin): no other node takes one.
     fn move_valid(&mut self, node: NodeId, parent: NodeId, child: Option<NodeId>) -> Result<(), Exception> {
         let p = self.node(parent)?;
-        if !(p.is_document() || p.is_fragment() || p.is_element()) {
+        if !(p.is_document() || p.is_fragment() || p.is_shadow_root() || p.is_element()) {
             return Err(Exception::HierarchyRequest);
         }
-        if self.root(parent)? != self.root(node)? {
+        if self.shadow_including_root(parent)? != self.shadow_including_root(node)? {
             return Err(Exception::HierarchyRequest);
         }
         if self.is_host_including_inclusive_ancestor(node, parent)? {
@@ -595,6 +598,7 @@ impl Dom {
         self.node_mut(node)?.parent = None;
         self.note_shift(old_parent, at, 1)?;
         self.part_forms(&[node], old_parent)?;
+        self.slots_removed(old_parent, &[node])?;
         self.add_transient_observers(node, old_parent)?;
         let new_previous = match child {
             Some(c) => self.previous_sibling(c)?,
@@ -615,7 +619,8 @@ impl Dom {
         moving.parent = Some(parent);
         moving.place = insert_at;
         self.note_shift(parent, insert_at.saturating_add(1), 1)?;
-        for d in self.subtree(node)? {
+        self.slots_inserted(parent, &[node], child.is_none())?;
+        for d in self.shadow_including_subtree(node)? {
             self.effect(Effect::Moved { node: d, old_ancestor: old_parent, subtree: node });
         }
         let moved = [node];
@@ -625,13 +630,16 @@ impl Dom {
     }
 
     /// "Adopt" `node` into `document`. The HTML Standard's adopting steps for template adopt its contents into
-    /// the new document's template contents owner.
+    /// the new document's template contents owner. A shadow root goes with its host alone: HierarchyRequest for one.
     pub fn adopt(&mut self, node: NodeId, document: NodeId) -> Result<(), Exception> {
         if !self.node(document)?.is_document() {
             return Err(Exception::InvalidState);
         }
         if self.node(node)?.is_document() {
             return Err(Exception::NotSupported);
+        }
+        if self.node(node)?.is_shadow_root() {
+            return Err(Exception::HierarchyRequest);
         }
         self.make_room(node, document)?;
         if self.node(node)?.parent.is_some() {
@@ -650,7 +658,7 @@ impl Dom {
             if old_document == target {
                 continue;
             }
-            let descendants = self.subtree(root)?;
+            let descendants = self.shadow_including_subtree(root)?;
             for &d in &descendants {
                 self.node_mut(d)?.document = target;
                 // An element's Attr nodes go with it.

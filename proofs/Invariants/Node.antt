@@ -12,8 +12,8 @@ from RattleGenerated.Prelude use length, ⊤, ◌-◌, ◌+◌, ◌<◌, ◌≤�
 
 abbrev pub node-impl-Dom-depth : node-impl-Dom-depth-given
 node-impl-Dom-depth = record {
-  loop-self = λ now. ⊤;
-  loop-self-measure = λ now. 258 - now.depth;
+  loop-next = λ now. ⊤;
+  loop-next-measure = λ now. 258 - now.depth;
 }
 
 abbrev pub node-impl-Dom-following_skipping_children : node-impl-Dom-following_skipping_children-given

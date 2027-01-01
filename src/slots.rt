@@ -1,0 +1,574 @@
+// Copyright 2026 The nest contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Shadow trees and their slots (DOM Standard §4.2.2 "Shadow tree", §4.8 "Interface ShadowRoot"), and the flat tree that a page is shown by (CSS
+//! Shadow Module §3.1 "Flattening the DOM into a box tree").
+//!
+//! A shadow root is the root of a tree of its own. It is no child of its host: what walks a tree from its root or up to it stays in that tree, and
+//! what goes through hosts says so in its name. Which nodes a slot is assigned is worked out as the trees change, and kept: a store without a
+//! shadow root keeps nothing and asks nothing. A change among a host's children goes over all of them, except for children that come last.
+//!
+//! "Signal a slot change" puts the slot on a list, which the host takes in its mutation observer microtask (`take_signaled_slots`) to fire
+//! `slotchange`.
+
+use crate::name::{self, DomString};
+use crate::node::{Dom, Exception, Kind, NodeId, ShadowInit, ShadowRoot, MAX_DEPTH};
+use std::collections::{HashMap, HashSet};
+use std::vec::Vec;
+
+/// The elements beside custom ones that may be hosts.
+const HOSTS: [&[u8]; 18] = [
+    b"article", b"aside", b"blockquote", b"body", b"div", b"footer", b"h1", b"h2", b"h3", b"h4", b"h5", b"h6", b"header", b"main", b"nav", b"p",
+    b"section", b"span",
+];
+
+/// What the slots of every shadow tree are assigned.
+#[derive(Drop)]
+pub(crate) struct Slots {
+    /// Whether the store ever had a shadow root.
+    any: bool,
+    /// The nodes that each slot is assigned, if it is assigned some, and the slot of each such node.
+    assigned: HashMap<NodeId, Vec<NodeId>>,
+    slot_of: HashMap<NodeId, NodeId>,
+    /// The nodes that `assign_slot` gave each slot, and the slot of each.
+    given: HashMap<NodeId, Vec<NodeId>>,
+    given_to: HashMap<NodeId, NodeId>,
+    signaled: Vec<NodeId>,
+}
+
+impl Slots {
+    pub(crate) fn new() -> Slots {
+        Slots { any: false, assigned: HashMap::new(), slot_of: HashMap::new(), given: HashMap::new(), given_to: HashMap::new(), signaled: Vec::new() }
+    }
+
+    /// Forgets a node that is released.
+    pub(crate) fn forget(&mut self, node: NodeId) {
+        if self.any {
+            self.assigned.remove(&node);
+            self.slot_of.remove(&node);
+            self.given.remove(&node);
+            self.given_to.remove(&node);
+            self.signaled.retain(|&slot| slot != node);
+        }
+    }
+}
+
+impl Dom {
+    // ---- Shadow roots
+
+    /// Whether the store ever had a shadow root.
+    pub(crate) fn has_shadow_roots(&self) -> bool {
+        self.slots.any
+    }
+
+    /// "Attach a shadow root" to `host`: `attachShadow`. NotSupported if the element may have none, by its name, or has one. One that is
+    /// declarative and of the same mode is given instead, emptied, and is declarative no more.
+    pub fn attach_shadow(&mut self, host: NodeId, init: ShadowInit) -> Result<NodeId, Exception> {
+        let element = self.element(host)?;
+        if !element.namespace.is_html() || !(name::is_valid_custom_element_name(&element.local) || HOSTS.iter().any(|known| name::is(&element.local, known))) {
+            return Err(Exception::NotSupported);
+        }
+        if let Some(root) = element.shadow_root {
+            let known = self.shadow_data(root)?;
+            if !known.declarative || known.init.is_open != init.is_open {
+                return Err(Exception::NotSupported);
+            }
+            self.replace_all(None, root)?;
+            self.shadow_data_mut(root)?.declarative = false;
+            return Ok(root);
+        }
+        if name::sum_capped(self.depth(host)?, 1) > MAX_DEPTH {
+            return Err(Exception::ResourceLimit);
+        }
+        let document = self.node_document(host)?;
+        let data = ShadowRoot { host, init, declarative: false, for_internals: false, slots: Vec::new() };
+        let root = self.add(Kind::ShadowRoot(data), Some(document))?;
+        self.element_mut(host)?.shadow_root = Some(root);
+        self.slots.any = true;
+        Ok(root)
+    }
+
+    /// The shadow root of an element, if it is a host.
+    pub fn shadow_root(&self, element: NodeId) -> Result<Option<NodeId>, Exception> {
+        Ok(self.element(element)?.shadow_root)
+    }
+
+    /// What only a shadow root has; InvalidState if `root` is none.
+    pub fn shadow_data(&self, root: NodeId) -> Result<&ShadowRoot, Exception> {
+        match &self.node(root)?.kind {
+            Kind::ShadowRoot(data) => Ok(data),
+            _ => Err(Exception::InvalidState),
+        }
+    }
+
+    fn shadow_data_mut(&mut self, root: NodeId) -> Result<&mut ShadowRoot, Exception> {
+        match &mut self.node_mut(root)?.kind {
+            Kind::ShadowRoot(data) => Ok(data),
+            _ => Err(Exception::InvalidState),
+        }
+    }
+
+    /// Says whether a parser made the root from markup (`ShadowRoot::declarative`).
+    pub fn set_declarative(&mut self, root: NodeId, declarative: bool) -> Result<(), Exception> {
+        self.shadow_data_mut(root)?.declarative = declarative;
+        Ok(())
+    }
+
+    /// Says whether the host's ElementInternals may have the root (`ShadowRoot::for_internals`).
+    pub fn set_for_internals(&mut self, root: NodeId, available: bool) -> Result<(), Exception> {
+        self.shadow_data_mut(root)?.for_internals = available;
+        Ok(())
+    }
+
+    /// The host of a node that is a shadow root; None for any other.
+    pub fn host(&self, node: NodeId) -> Result<Option<NodeId>, Exception> {
+        Ok(match &self.node(node)?.kind {
+            Kind::ShadowRoot(data) => Some(data.host),
+            _ => None,
+        })
+    }
+
+    /// The shadow root whose tree a node is in, if it is in one.
+    pub fn containing_shadow_root(&self, node: NodeId) -> Result<Option<NodeId>, Exception> {
+        let root = self.root(node)?;
+        Ok(if self.node(root)?.is_shadow_root() { Some(root) } else { None })
+    }
+
+    /// The shadow-including root: the root of the tree of the outermost host around the node.
+    pub fn shadow_including_root(&self, node: NodeId) -> Result<NodeId, Exception> {
+        let mut at = self.root(node)?;
+        // Each step goes to a tree that was there before the one within it.
+        for _ in 0..self.capacity() {
+            match self.host(at)? {
+                Some(host) => at = self.root(host)?,
+                None => return Ok(at),
+            }
+        }
+        Err(Exception::Corrupt)
+    }
+
+    /// Whether `ancestor` is `node` or one of its shadow-including ancestors.
+    pub fn is_shadow_including_inclusive_ancestor(&self, ancestor: NodeId, node: NodeId) -> Result<bool, Exception> {
+        let mut at = node;
+        for _ in 0..self.capacity().saturating_add(1) {
+            if at == ancestor {
+                return Ok(true);
+            }
+            let next = match self.parent(at)? {
+                Some(parent) => Some(parent),
+                None => self.host(at)?,
+            };
+            match next {
+                Some(next) => at = next,
+                None => return Ok(false),
+            }
+        }
+        Err(Exception::Corrupt)
+    }
+
+    /// The shadow-including inclusive descendants of `root` in shadow-including tree order: a host's shadow root and its tree come after the host
+    /// and before its children.
+    pub fn shadow_including_subtree(&self, root: NodeId) -> Result<Vec<NodeId>, Exception> {
+        let mut out: Vec<NodeId> = Vec::new();
+        // What is still to come, the next of it last.
+        let mut work: Vec<NodeId> = Vec::new();
+        work.push(root);
+        for _ in 0..self.capacity().saturating_add(1) {
+            let Some(id) = work.pop() else { return Ok(out) };
+            out.push(id);
+            let node = self.node(id)?;
+            for &child in node.children.iter().rev() {
+                work.push(child);
+            }
+            if let Kind::Element(element) = &node.kind {
+                if let Some(shadow) = element.shadow_root {
+                    work.push(shadow);
+                }
+            }
+        }
+        if work.len() == 0 { Ok(out) } else { Err(Exception::Corrupt) }
+    }
+
+    // ---- Slots
+
+    /// Whether the node is a `slot` element of HTML.
+    pub fn is_slot(&self, node: NodeId) -> Result<bool, Exception> {
+        Ok(self.node(node)?.is_html_element(b"slot"))
+    }
+
+    /// Whether the node may be assigned to a slot: an element or a text.
+    fn is_slottable(&self, node: NodeId) -> Result<bool, Exception> {
+        let node = self.node(node)?;
+        Ok(node.is_element() || node.is_text())
+    }
+
+    /// The value of an attribute, empty without it or for a node that has none.
+    fn word(&self, node: NodeId, local: &[u8]) -> Result<&[u16], Exception> {
+        if let Some(element) = self.node(node)?.element() {
+            for attribute in &element.attributes {
+                if attribute.namespace.is_none() && name::is(&attribute.local, local) {
+                    return Ok(&attribute.value);
+                }
+            }
+        }
+        Ok(&[])
+    }
+
+    /// "Signal a slot change".
+    fn signal(&mut self, slot: NodeId) {
+        if !self.slots.signaled.contains(&slot) {
+            self.slots.signaled.push(slot);
+        }
+        self.observers.ask_for_microtask();
+    }
+
+    /// The slots whose assigned nodes changed since the last call, in the order in which they did: the host's mutation observer microtask takes them
+    /// and fires `slotchange` at each, after it told the observers.
+    pub fn take_signaled_slots(&mut self) -> Vec<NodeId> {
+        let mut taken: Vec<NodeId> = Vec::new();
+        core::mem::swap(&mut taken, &mut self.slots.signaled);
+        taken
+    }
+
+    /// Gives a slot its nodes, and signals if they are others than it had.
+    fn set_assigned(&mut self, slot: NodeId, nodes: Vec<NodeId>) {
+        let old = self.slots.assigned.remove(&slot).unwrap_or(Vec::new());
+        let same = old == nodes;
+        if !same {
+            for node in &old {
+                // Another slot may have it by now.
+                if self.slots.slot_of.get(node) == Some(&slot) {
+                    self.slots.slot_of.remove(node);
+                }
+            }
+            for &node in &nodes {
+                self.slots.slot_of.insert(node, slot);
+            }
+        }
+        if nodes.len() > 0 {
+            self.slots.assigned.insert(slot, nodes);
+        }
+        if !same {
+            self.signal(slot);
+        }
+    }
+
+    /// "Assign slottables for a tree", of a shadow root; nothing for any other root.
+    fn assign_tree(&mut self, root: NodeId) -> Result<(), Exception> {
+        let (host, is_manual, slots) = match &self.node(root)?.kind {
+            Kind::ShadowRoot(data) => (data.host, data.init.manual_slots, data.slots.clone()),
+            _ => return Ok(()),
+        };
+        let mut lists: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+        if is_manual {
+            for &slot in &slots {
+                let mut list: Vec<NodeId> = Vec::new();
+                if let Some(given) = self.slots.given.get(&slot) {
+                    for &node in given {
+                        // One that was given may be gone.
+                        if self.node(node).map_or(false, |node| node.parent == Some(host)) {
+                            list.push(node);
+                        }
+                    }
+                }
+                lists.insert(slot, list);
+            }
+        } else {
+            // Of two of a name the first in tree order has the nodes.
+            let mut named: HashMap<DomString, NodeId> = HashMap::new();
+            for &slot in slots.iter().rev() {
+                named.insert(self.word(slot, b"name")?.to_vec(), slot);
+            }
+            for &child in &self.node(host)?.children {
+                if !self.is_slottable(child)? {
+                    continue;
+                }
+                if let Some(&slot) = named.get(self.word(child, b"slot")?) {
+                    lists.entry(slot).or_insert(Vec::new()).push(child);
+                }
+            }
+        }
+        for slot in slots {
+            let list = lists.remove(&slot).unwrap_or(Vec::new());
+            self.set_assigned(slot, list);
+        }
+        Ok(())
+    }
+
+    /// Finds the slots of a shadow tree again, after some came or went, and assigns them their nodes.
+    fn find_slots(&mut self, root: NodeId) -> Result<(), Exception> {
+        let mut slots: Vec<NodeId> = Vec::new();
+        for node in self.subtree(root)? {
+            if self.is_slot(node)? {
+                slots.push(node);
+            }
+        }
+        self.shadow_data_mut(root)?.slots = slots;
+        self.assign_tree(root)
+    }
+
+    fn has_slot(&self, trees: &[NodeId]) -> Result<bool, Exception> {
+        for &tree in trees {
+            for node in self.subtree(tree)? {
+                if self.is_slot(node)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// The steps for slots as `nodes` were put into `parent`, as its last children if `at_end`.
+    pub(crate) fn slots_inserted(&mut self, parent: NodeId, nodes: &[NodeId], at_end: bool) -> Result<(), Exception> {
+        if !self.slots.any {
+            return Ok(());
+        }
+        let shadow = match self.node(parent)?.element() {
+            Some(element) => element.shadow_root,
+            None => None,
+        };
+        if let Some(root) = shadow {
+            let data = self.shadow_data(root)?;
+            if !data.init.manual_slots {
+                if at_end {
+                    for &node in nodes {
+                        self.assign_last(root, node)?;
+                    }
+                } else {
+                    self.assign_tree(root)?;
+                }
+            }
+        }
+        let root = self.root(parent)?;
+        if self.node(root)?.is_shadow_root() {
+            if self.is_slot(parent)? && !self.slots.assigned.contains_key(&parent) {
+                // What it shows is its own children.
+                self.signal(parent);
+            }
+            if self.has_slot(nodes)? {
+                self.find_slots(root)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// "Assign a slot" for the last child of the host of `root`.
+    fn assign_last(&mut self, root: NodeId, node: NodeId) -> Result<(), Exception> {
+        if !self.is_slottable(node)? {
+            return Ok(());
+        }
+        let wanted = self.word(node, b"slot")?;
+        let mut found: Option<NodeId> = None;
+        for &slot in &self.shadow_data(root)?.slots {
+            if found.is_none() && self.word(slot, b"name")? == wanted {
+                found = Some(slot);
+            }
+        }
+        if let Some(slot) = found {
+            self.slots.assigned.entry(slot).or_insert(Vec::new()).push(node);
+            self.slots.slot_of.insert(node, slot);
+            self.signal(slot);
+        }
+        Ok(())
+    }
+
+    /// The steps for slots as `nodes` were taken out of `parent`.
+    pub(crate) fn slots_removed(&mut self, parent: NodeId, nodes: &[NodeId]) -> Result<(), Exception> {
+        if !self.slots.any {
+            return Ok(());
+        }
+        let mut left: Vec<NodeId> = Vec::new();
+        let mut seen: HashSet<NodeId> = HashSet::new();
+        for node in nodes {
+            if let Some(slot) = self.slots.slot_of.remove(node) {
+                if seen.insert(slot) {
+                    left.push(slot);
+                }
+            }
+        }
+        for slot in left {
+            let mut list = self.slots.assigned.remove(&slot).unwrap_or(Vec::new());
+            let slot_of = &self.slots.slot_of;
+            list.retain(|node| slot_of.get(node) == Some(&slot));
+            if list.len() > 0 {
+                self.slots.assigned.insert(slot, list);
+            }
+            self.signal(slot);
+        }
+        let root = self.root(parent)?;
+        if self.node(root)?.is_shadow_root() {
+            if self.is_slot(parent)? && !self.slots.assigned.contains_key(&parent) {
+                self.signal(parent);
+            }
+            if self.has_slot(nodes)? {
+                // Those that went out have nothing any more.
+                for &tree in nodes {
+                    for node in self.subtree(tree)? {
+                        if self.slots.assigned.contains_key(&node) {
+                            self.set_assigned(node, Vec::new());
+                        }
+                    }
+                }
+                self.find_slots(root)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The steps for slots as the attribute `local` in no namespace got another value.
+    pub(crate) fn slots_renamed(&mut self, element: NodeId, local: &[u16]) -> Result<(), Exception> {
+        if !self.slots.any {
+            return Ok(());
+        }
+        if name::is(local, b"slot") {
+            if let Some(parent) = self.parent(element)? {
+                let shadow = match self.node(parent)?.element() {
+                    Some(host) => host.shadow_root,
+                    None => None,
+                };
+                if let Some(root) = shadow {
+                    if !self.shadow_data(root)?.init.manual_slots {
+                        self.assign_tree(root)?;
+                    }
+                }
+            }
+        } else if name::is(local, b"name") && self.is_slot(element)? {
+            let root = self.root(element)?;
+            self.assign_tree(root)?;
+        }
+        Ok(())
+    }
+
+    /// `slot.assign(...nodes)`: the slot's nodes in a shadow tree whose slots are assigned by hand, those of them that are children of its host.
+    /// InvalidState if `slot` is no slot or one of the nodes neither an element nor a text.
+    pub fn assign_slot(&mut self, slot: NodeId, nodes: &[NodeId]) -> Result<(), Exception> {
+        if !self.is_slot(slot)? {
+            return Err(Exception::InvalidState);
+        }
+        for &node in nodes {
+            if !self.is_slottable(node)? {
+                return Err(Exception::InvalidState);
+            }
+        }
+        for node in self.slots.given.remove(&slot).unwrap_or(Vec::new()) {
+            self.slots.given_to.remove(&node);
+        }
+        let mut list: Vec<NodeId> = Vec::new();
+        for &node in nodes {
+            match self.slots.given_to.insert(node, slot) {
+                // It is there twice: the first place counts.
+                Some(before) if before == slot => continue,
+                Some(before) => if let Some(other) = self.slots.given.get_mut(&before) {
+                    other.retain(|&one| one != node);
+                },
+                None => {}
+            }
+            list.push(node);
+        }
+        self.slots.given.insert(slot, list);
+        let root = self.root(slot)?;
+        self.assign_tree(root)
+    }
+
+    /// The slot that a node is assigned to ("find a slot"); with `open`, none of a closed shadow tree: `assignedSlot`.
+    pub fn assigned_slot(&self, node: NodeId, open: bool) -> Result<Option<NodeId>, Exception> {
+        self.node(node)?;
+        let Some(&slot) = self.slots.slot_of.get(&node) else { return Ok(None) };
+        if open {
+            let root = self.root(slot)?;
+            if !self.shadow_data(root)?.init.is_open {
+                return Ok(None);
+            }
+        }
+        Ok(Some(slot))
+    }
+
+    /// The nodes that a slot is assigned: `assignedNodes()`.
+    pub fn assigned_nodes(&self, slot: NodeId) -> Result<Vec<NodeId>, Exception> {
+        self.node(slot)?;
+        Ok(match self.slots.assigned.get(&slot) {
+            Some(nodes) => nodes.clone(),
+            None => Vec::new(),
+        })
+    }
+
+    /// "Find flattened slottables": the nodes of a slot, its children where it is assigned none, with those of each slot among them in its place:
+    /// `assignedNodes({ flatten: true })`.
+    pub fn flattened_nodes(&self, slot: NodeId) -> Result<Vec<NodeId>, Exception> {
+        let mut out: Vec<NodeId> = Vec::new();
+        if !self.is_slot(slot)? || self.containing_shadow_root(slot)?.is_none() {
+            return Ok(out);
+        }
+        // What is still to come, the next of it last.
+        let mut work: Vec<NodeId> = Vec::new();
+        work.push(slot);
+        for _ in 0..self.capacity().saturating_add(1) {
+            let Some(node) = work.pop() else { return Ok(out) };
+            if self.is_slot(node)? && self.containing_shadow_root(node)?.is_some() {
+                let nodes = match self.slots.assigned.get(&node) {
+                    Some(nodes) => nodes,
+                    None => self.children(node)?,
+                };
+                for &one in nodes.iter().rev() {
+                    if self.is_slottable(one)? {
+                        work.push(one);
+                    }
+                }
+            } else {
+                out.push(node);
+            }
+        }
+        if work.len() == 0 { Ok(out) } else { Err(Exception::Corrupt) }
+    }
+
+    // ---- The flat tree
+
+    /// The parent of a node in the flat tree: its slot, for a child of a host; the host, for a child of a shadow root. None for a node without a parent, and
+    /// for one that is not in the flat tree itself: a host's child without a slot, and a slot's child where the slot is assigned others.
+    pub fn flat_parent(&self, node: NodeId) -> Result<Option<NodeId>, Exception> {
+        let Some(parent) = self.parent(node)? else { return Ok(None) };
+        if !self.slots.any {
+            return Ok(Some(parent));
+        }
+        if let Some(host) = self.host(parent)? {
+            return Ok(Some(host));
+        }
+        if let Some(element) = self.node(parent)?.element() {
+            if element.shadow_root.is_some() {
+                return Ok(self.slots.slot_of.get(&node).copied());
+            }
+        }
+        Ok(if self.slots.assigned.contains_key(&parent) { None } else { Some(parent) })
+    }
+
+    /// The children of a node in the flat tree: those of a host's shadow root, and the nodes that a slot is assigned, if it is assigned some.
+    pub fn flat_children(&self, node: NodeId) -> Result<&Vec<NodeId>, Exception> {
+        let known = self.node(node)?;
+        if self.slots.any {
+            if let Some(Some(root)) = known.element().map(|element| element.shadow_root) {
+                return self.children(root);
+            }
+            if let Some(nodes) = self.slots.assigned.get(&node) {
+                return Ok(nodes);
+            }
+        }
+        Ok(&known.children)
+    }
+
+    /// Whether a node is in the flat tree of its document: each flat parent from it up to the document's element is there.
+    pub fn is_in_flat_tree(&self, node: NodeId) -> Result<bool, Exception> {
+        let mut at = node;
+        for _ in 0..self.capacity().saturating_add(1) {
+            match self.flat_parent(at)? {
+                Some(parent) => {
+                    if self.node(parent)?.is_document() {
+                        return Ok(true);
+                    }
+                    at = parent;
+                }
+                None => return Ok(false),
+            }
+        }
+        Err(Exception::Corrupt)
+    }
+}

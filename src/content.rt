@@ -8,6 +8,7 @@ use crate::mutate::Effect;
 use crate::name::{self, is_same, Context, DomString, Namespace};
 use crate::node::{Attribute, Dom, Exception, Kind, Mode, NodeId, ScriptState, Document as DocumentData};
 use crate::observe::RecordKind;
+use std::boxed::Box;
 use std::vec::Vec;
 
 /// Puts `data` in place of `count` units of `text` from `offset`: what is before them is not gone through.
@@ -488,6 +489,7 @@ impl Dom {
                 // The cloning steps of a script element (HTML Standard §4.12.1.1).
                 self.element_mut(copy)?.script.already_started = e.script.already_started;
                 self.element_mut(copy)?.nonce = e.nonce;
+                self.element_mut(copy)?.is = e.is;
                 Ok(copy)
             }
             Kind::Document(d) => {
@@ -502,6 +504,7 @@ impl Dom {
             Kind::Comment(d) => self.create_comment(target_document, d),
             Kind::ProcessingInstruction { target, data, .. } => self.create_processing_instruction(target_document, target, data),
             Kind::Fragment { .. } => self.create_fragment(target_document),
+            Kind::ShadowRoot(_) => Err(Exception::NotSupported),
             Kind::Attr { .. } => {
                 let fields = self.attr_fields(node)?;
                 self.create_attr(target_document, fields.namespace, fields.prefix, fields.local, fields.value)
@@ -512,17 +515,18 @@ impl Dom {
 
     /// "Clone a node" with `subtree`, into `document` (the node's own when None): cloneNode and importNode. The
     /// HTML Standard's cloning steps for template clone its contents' children into the copy's contents. The copies have their
-    /// attributes from the start: no `AttributeChanged` tells of them.
+    /// attributes from the start: no `AttributeChanged` tells of them. A clonable shadow root is copied with its host, whatever `subtree` says;
+    /// NotSupported for a shadow root itself.
     pub fn clone_node(&mut self, node: NodeId, document: Option<NodeId>, subtree: bool) -> Result<NodeId, Exception> {
         let is_document = self.node(node)?.is_document();
         let root_copy = self.clone_single(node, document)?;
         // A clone of a document is its own node document, and its descendants' too.
         let document = if is_document { Some(root_copy) } else { document };
-        if !subtree {
+        if !subtree && !self.has_clonable_root(node)? {
             return Ok(root_copy);
         }
         let steps = self.effects.len();
-        if let Err(error) = self.clone_children(node, root_copy, document) {
+        if let Err(error) = self.clone_children(node, root_copy, document, subtree) {
             self.effects.truncate(steps);
             self.release_whole(root_copy)?;
             return Err(error);
@@ -530,11 +534,36 @@ impl Dom {
         Ok(root_copy)
     }
 
-    /// "Clone the children" of `node` into `root_copy`, those of its templates' contents among them.
-    fn clone_children(&mut self, node: NodeId, root_copy: NodeId, document: Option<NodeId>) -> Result<(), Exception> {
+    /// Whether an element has a shadow root that its clones have too.
+    fn has_clonable_root(&self, node: NodeId) -> Result<bool, Exception> {
+        let Some(element) = self.node(node)?.element() else { return Ok(false) };
+        match element.shadow_root {
+            Some(root) => Ok(self.shadow_data(root)?.init.clonable),
+            None => Ok(false),
+        }
+    }
+
+    /// Gives the copy of a host a copy of its shadow root, whose children are still to be copied, if it is clonable: the two roots.
+    fn clone_root(&mut self, source: NodeId, copy: NodeId) -> Result<Option<(NodeId, NodeId)>, Exception> {
+        if !self.has_clonable_root(source)? {
+            return Ok(None);
+        }
+        let Some(root) = self.element(source)?.shadow_root else { return Ok(None) };
+        let (init, declarative) = (self.shadow_data(root)?.init, self.shadow_data(root)?.declarative);
+        let own = self.attach_shadow(copy, init)?;
+        self.set_declarative(own, declarative)?;
+        Ok(Some((root, own)))
+    }
+
+    /// "Clone the children" of `node` into `root_copy` if `subtree`, those of its templates' contents among them, and the shadow trees of it all.
+    fn clone_children(&mut self, node: NodeId, root_copy: NodeId, document: Option<NodeId>, subtree: bool) -> Result<(), Exception> {
         // (source, its copy, the document of the copies of its children): each source is copied once.
         let mut work: Vec<(NodeId, NodeId, Option<NodeId>)> = Vec::new();
-        work.push((node, root_copy, document));
+        if subtree {
+            work.push((node, root_copy, document));
+        } else if let Some((root, own)) = self.clone_root(node, root_copy)? {
+            work.push((root, own, document));
+        }
         let mut fuel = self.nodes.len() + 1;
         while let Some((source, copy, children_document)) = work.pop() {
             if fuel == 0 {
@@ -552,6 +581,9 @@ impl Dom {
             if let (Some(sc), Some(cc)) = (source_contents, copy_contents) {
                 let contents_document = self.node(cc)?.document;
                 work.push((sc, cc, Some(contents_document)));
+            }
+            if let Some((root, own)) = self.clone_root(source, copy)? {
+                work.push((root, own, children_document));
             }
             let mut children: Vec<NodeId> = Vec::new();
             children.extend_from_slice(&self.node(source)?.children);
@@ -630,6 +662,24 @@ impl Dom {
     /// Says that the element's tag had two attributes of one name (`Element::duplicate_attribute`).
     pub fn set_duplicate_attribute(&mut self, element: NodeId) -> Result<(), Exception> {
         self.element_mut(element)?.duplicate_attribute = true;
+        Ok(())
+    }
+
+    /// Sets the `is` value of an element (`Element::is`).
+    pub fn set_is(&mut self, element: NodeId, is: Option<DomString>) -> Result<(), Exception> {
+        self.element_mut(element)?.is = is.map(Box::new);
+        Ok(())
+    }
+
+    /// Says whether an element's custom element state is "custom" (`Element::is_custom`).
+    pub fn set_custom(&mut self, element: NodeId, is_custom: bool) -> Result<(), Exception> {
+        self.element_mut(element)?.is_custom = is_custom;
+        Ok(())
+    }
+
+    /// Sets the prefix of an element, as "create an element" does once a custom element's constructor made it.
+    pub fn set_prefix(&mut self, element: NodeId, prefix: Option<DomString>) -> Result<(), Exception> {
+        self.element_mut(element)?.prefix = prefix;
         Ok(())
     }
 

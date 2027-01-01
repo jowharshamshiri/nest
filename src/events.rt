@@ -13,7 +13,7 @@
 //! listener list"); a listener removed meanwhile is no longer in the list, which is its "removed" flag.
 
 use crate::name::{self, DomString};
-use crate::node::{Dom, Exception, NodeId, MAX_DEPTH};
+use crate::node::{Dom, Exception, Kind, NodeId};
 use std::collections::HashMap;
 use std::vec::Vec;
 
@@ -47,6 +47,9 @@ pub struct PathItem {
     pub invocation_target: Target,
     pub shadow_adjusted_target: Option<Target>,
     pub related_target: Option<Target>,
+    /// Whether it is the root of a closed shadow tree, or a slot in one that the item before it is assigned to.
+    pub root_of_closed_tree: bool,
+    pub slot_in_closed_tree: bool,
 }
 
 #[derive(Clone, Drop)]
@@ -117,11 +120,61 @@ impl Event {
         self.cancelable = cancelable;
     }
 
-    /// `composedPath()`, without shadow trees: the path's invocation targets, from the target outwards.
+    /// `composedPath()`: the targets of the path that the current target may see, from the innermost outwards. What is in a closed shadow tree is left out for
+    /// one outside it.
     pub fn composed_path(&self) -> Vec<Target> {
+        let mut at: usize = 0;
+        let mut level: i64 = 0;
+        if let Some(current) = self.current_target {
+            let mut index = self.path.len();
+            for item in self.path.iter().rev() {
+                index = index.saturating_sub(1);
+                if item.root_of_closed_tree {
+                    level = level.saturating_add(1);
+                }
+                if item.invocation_target == current {
+                    at = index;
+                    break;
+                }
+                if item.slot_in_closed_tree {
+                    level = level.saturating_sub(1);
+                }
+            }
+        }
+        // Inwards from the current target, and then outwards.
+        let mut inner: Vec<Target> = Vec::new();
+        let (mut hidden, mut most) = (level, level);
+        for item in self.path.iter().take(at).rev() {
+            if item.root_of_closed_tree {
+                hidden = hidden.saturating_add(1);
+            }
+            if hidden <= most {
+                inner.push(item.invocation_target);
+            }
+            if item.slot_in_closed_tree {
+                hidden = hidden.saturating_sub(1);
+                most = most.min(hidden);
+            }
+        }
         let mut out: Vec<Target> = Vec::new();
-        for item in &self.path {
+        for &target in inner.iter().rev() {
+            out.push(target);
+        }
+        if let Some(item) = self.path.get(at) {
             out.push(item.invocation_target);
+        }
+        let (mut hidden, mut most) = (level, level);
+        for item in self.path.iter().skip(at.saturating_add(1)) {
+            if item.slot_in_closed_tree {
+                hidden = hidden.saturating_add(1);
+            }
+            if hidden <= most {
+                out.push(item.invocation_target);
+            }
+            if item.root_of_closed_tree {
+                hidden = hidden.saturating_sub(1);
+                most = most.min(hidden);
+            }
         }
         out
     }
@@ -320,15 +373,110 @@ impl Dom {
         &self.listeners.lists
     }
 
-    /// "Get the parent" of `target` for the event: a node's parent, a document's `window` unless the event is a load
-    /// event, and none for an object of the host's.
-    fn event_parent(&self, window: Option<Target>, target: Target, event: &Event) -> Result<Option<Target>, Exception> {
+    /// "Get the parent" of a target, in the path of an event that began in the tree of `first`: a node's slot or its parent, a shadow root's host unless the
+    /// event is not composed and began in its tree, and for a document the window, but not for a `load` event.
+    fn event_parent(&self, window: Option<Target>, target: Target, event: &Event, first: Option<NodeId>) -> Result<Option<Target>, Exception> {
         let Target::Node(n) = target else { return Ok(None) };
         let node = self.node(n)?;
         if node.is_document() {
             return Ok(if name::is(&event.event_type, b"load") { None } else { window });
         }
+        if let Some(host) = self.host(n)? {
+            return Ok(if !event.composed && first == Some(n) { None } else { Some(Target::Node(host)) });
+        }
+        if let Some(slot) = self.assigned_slot(n, false)? {
+            return Ok(Some(Target::Node(slot)));
+        }
         Ok(node.parent.map(Target::Node))
+    }
+
+    /// "Retarget" `a` against `b`: the nearest host of it, or itself, that `b` may see.
+    pub fn retarget(&self, a: Target, b: Target) -> Result<Target, Exception> {
+        let mut at = a;
+        if !self.has_shadow_roots() {
+            return Ok(a);
+        }
+        // Each step goes to a tree that was there before the one within it.
+        for _ in 0..self.capacity().saturating_add(1) {
+            let Target::Node(node) = at else { return Ok(at) };
+            let root = self.root(node)?;
+            let Some(host) = self.host(root)? else { return Ok(at) };
+            if let Target::Node(other) = b {
+                if self.is_shadow_including_inclusive_ancestor(root, other)? {
+                    return Ok(at);
+                }
+            }
+            at = Target::Node(host);
+        }
+        Err(Exception::Corrupt)
+    }
+
+    fn retargeted(&self, a: Option<Target>, b: Target) -> Result<Option<Target>, Exception> {
+        match a {
+            Some(a) => Ok(Some(self.retarget(a, b)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Whether the node is in a shadow tree, or its root.
+    fn is_hidden(&self, target: Option<Target>) -> Result<bool, Exception> {
+        match target {
+            Some(Target::Node(node)) => Ok(self.containing_shadow_root(node)?.is_some()),
+            _ => Ok(false),
+        }
+    }
+
+    /// An item of a path ("append to an event path").
+    fn path_item(&self, target: Target, seen: Option<Target>, related_target: Option<Target>, slot_in_closed_tree: bool) -> Result<PathItem, Exception> {
+        let root_of_closed_tree = match target {
+            Target::Node(node) => match &self.node(node)?.kind {
+                Kind::ShadowRoot(data) => !data.init.is_open,
+                _ => false,
+            },
+            Target::Host(_) => false,
+        };
+        Ok(PathItem { invocation_target: target, shadow_adjusted_target: seen, related_target, root_of_closed_tree, slot_in_closed_tree })
+    }
+
+    /// The path of an event at `target`, which `seen` stands for; empty where the event is not to be told, as its related target is the same outside a shadow tree.
+    fn event_path(&self, event: &Event, target: Target, seen: Target, window: Option<Target>) -> Result<Vec<PathItem>, Exception> {
+        let mut path: Vec<PathItem> = Vec::new();
+        let related = self.retargeted(event.related_target, target)?;
+        if related == Some(target) && event.related_target != Some(target) {
+            return Ok(path);
+        }
+        path.push(self.path_item(target, Some(seen), related, false)?);
+        let first = match target {
+            Target::Node(node) => Some(self.root(node)?),
+            Target::Host(_) => None,
+        };
+        // The target that the items outside its tree do not see, and the last item.
+        let (mut within, mut at) = (target, target);
+        for _ in 0..self.capacity().saturating_add(2) {
+            let Some(parent) = self.event_parent(window, at, event, first)? else { return Ok(path) };
+            let mut slot_in_closed_tree = false;
+            if let (Target::Node(node), Target::Node(slot)) = (at, parent) {
+                if self.assigned_slot(node, false)? == Some(slot) {
+                    slot_in_closed_tree = self.assigned_slot(node, true)?.is_none();
+                }
+            }
+            let related = self.retargeted(event.related_target, parent)?;
+            let sees = !self.has_shadow_roots() || match (within, parent) {
+                (_, Target::Host(_)) => true,
+                (Target::Node(node), Target::Node(other)) => self.is_shadow_including_inclusive_ancestor(self.root(node)?, other)?,
+                _ => false,
+            };
+            if sees {
+                path.push(self.path_item(parent, None, related, slot_in_closed_tree)?);
+            } else if related == Some(parent) {
+                return Ok(path);
+            } else {
+                within = parent;
+                path.push(self.path_item(parent, Some(parent), related, slot_in_closed_tree)?);
+            }
+            at = parent;
+        }
+        Err(Exception::Corrupt)
     }
 }
 
@@ -348,6 +496,8 @@ pub struct Dispatch {
     found: bool,
     /// The event's own type while its legacy one is tried.
     original: Option<DomString>,
+    /// Whether the event has no targets once it has ended: they are in a shadow tree that what comes after is not to see.
+    clears: bool,
 }
 
 impl Dispatch {
@@ -359,26 +509,22 @@ impl Dispatch {
         if event.dispatching || !event.initialized {
             return Err(Exception::InvalidState);
         }
-        let related_target = event.related_target;
         let seen = match shown {
             Some(other) => other,
             None => target,
         };
-        let mut path: Vec<PathItem> = Vec::new();
-        path.push(PathItem { invocation_target: target, shadow_adjusted_target: Some(seen), related_target });
-        // Without shadow trees, every parent is appended with no shadow-adjusted target.
-        let mut parent = dom.event_parent(window, target, event)?;
-        for _ in 0..MAX_DEPTH + 4 {
-            let Some(p) = parent else { break };
-            path.push(PathItem { invocation_target: p, shadow_adjusted_target: None, related_target });
-            parent = dom.event_parent(window, p, event)?;
-        }
-        if parent.is_some() {
-            return Err(Exception::Corrupt);
+        let path = dom.event_path(event, target, seen, window)?;
+        let mut clears = false;
+        for item in &path {
+            if item.shadow_adjusted_target.is_some() {
+                clears = dom.is_hidden(item.shadow_adjusted_target)? || dom.is_hidden(item.related_target)?;
+            }
         }
         event.dispatching = true;
+        if path.len() > 0 {
+            event.target = Some(seen);
+        }
         event.path = path;
-        event.target = Some(seen);
         Ok(Dispatch {
             position: 0,
             current: target,
@@ -387,6 +533,7 @@ impl Dispatch {
             at: 0,
             found: false,
             original: None,
+            clears,
         })
     }
 
@@ -415,6 +562,10 @@ impl Dispatch {
         event.dispatching = false;
         event.stop_propagation = false;
         event.stop_immediate_propagation = false;
+        if self.clears {
+            event.target = None;
+            event.related_target = None;
+        }
         None
     }
 
@@ -480,6 +631,16 @@ impl Dispatch {
             }
             self.current = item.invocation_target;
             self.capturing = capturing;
+            // What is seen here: the target of this tree, or of one around it.
+            let related_target = item.related_target;
+            let mut target = None;
+            for item in event.path.iter().take(index.saturating_add(1)) {
+                if item.shadow_adjusted_target.is_some() {
+                    target = item.shadow_adjusted_target;
+                }
+            }
+            event.target = target;
+            event.related_target = related_target;
             event.event_phase = if at_target {
                 AT_TARGET
             } else if capturing {

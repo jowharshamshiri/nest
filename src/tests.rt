@@ -8,7 +8,7 @@ use crate::api::NodeOrString;
 use crate::events::{self, Dispatch, Event, Target};
 use crate::mutate::Effect;
 use crate::name::{self, Context, DomString, NameError, Namespace};
-use crate::node::{Attribute, Dom, Exception, Mode, NodeId, ScriptState, MAX_DEPTH};
+use crate::node::{Attribute, Dom, Exception, Mode, NodeId, ScriptState, ShadowInit, MAX_DEPTH};
 use crate::observe::{Init, Record, RecordKind, TypeError};
 use crate::traversal::{FilterResult, Motion, Pointer, Step, Walk, Walker, SHOW_ALL};
 use std::vec::Vec;
@@ -2347,4 +2347,364 @@ fn the_readmes_example_does_what_it_says() {
     let list = readme_list(&mut dom, document, &[b"one", b"two"]).ok().unwrap();
     let entry = at(&dom.elements_by_tag_name(list, &s(b"li")).ok().unwrap(), 1);
     assert!(readme_click(&mut dom, entry) == Ok(vec![1]) && dom.text_content(list) == Ok(Some(s(b"onetwo"))));
+}
+
+// ---- Shadow trees
+
+const OPEN: ShadowInit = ShadowInit { is_open: true, delegates_focus: false, manual_slots: false, clonable: false, serializable: false };
+const CLOSED: ShadowInit = ShadowInit { is_open: false, ..OPEN };
+
+#[partial]
+fn slot(dom: &mut Dom, parent: NodeId, slot_name: &[u8]) -> NodeId {
+    let document = dom.node_document(parent).ok().unwrap();
+    let made = element(dom, document, b"slot");
+    if slot_name.len() > 0 {
+        dom.set_attribute(made, &s(b"name"), s(slot_name)).ok().unwrap();
+    }
+    dom.append_child(made, parent).ok().unwrap()
+}
+
+/// A child of `parent` for the slot of this name.
+#[partial]
+fn child(dom: &mut Dom, parent: NodeId, slot_name: &[u8]) -> NodeId {
+    let document = dom.node_document(parent).ok().unwrap();
+    let made = element(dom, document, b"p");
+    if slot_name.len() > 0 {
+        dom.set_attribute(made, &s(b"slot"), s(slot_name)).ok().unwrap();
+    }
+    dom.append_child(made, parent).ok().unwrap()
+}
+
+/// A document, a host in its body, and the host's shadow root.
+#[partial]
+fn hosted(dom: &mut Dom, init: ShadowInit) -> (NodeId, NodeId, NodeId) {
+    let d = html_document(dom);
+    let b = body(dom, d);
+    let host = element(dom, d, b"div");
+    dom.append_child(host, b).ok().unwrap();
+    let root = dom.attach_shadow(host, init).ok().unwrap();
+    (d, host, root)
+}
+
+#[test]
+#[partial]
+fn section_4_8_a_shadow_root_is_attached_once_to_elements_that_may_have_one() {
+    let mut dom = Dom::new();
+    let (d, host, root) = hosted(&mut dom, OPEN);
+    assert!(dom.shadow_root(host) == Ok(Some(root)) && dom.host(root) == Ok(Some(host)) && dom.host(host) == Ok(None));
+    assert!(dom.node(root).ok().unwrap().node_type() == 11 && dom.parent(root) == Ok(None) && children(&dom, host).len() == 0);
+    assert!(dom.attach_shadow(host, OPEN) == Err(Exception::NotSupported));
+    for local in [b"input".as_slice(), b"a", b"font-face", b"x-A", b"button"] {
+        let other = element(&mut dom, d, local);
+        assert!(dom.attach_shadow(other, OPEN) == Err(Exception::NotSupported));
+    }
+    let other = dom.create_element(d, Namespace::Svg, None, s(b"div")).ok().unwrap();
+    assert!(dom.attach_shadow(other, OPEN) == Err(Exception::NotSupported));
+    for local in [b"x-a".as_slice(), b"section", b"h6", b"span"] {
+        let other = element(&mut dom, d, local);
+        assert!(dom.attach_shadow(other, CLOSED).is_ok());
+    }
+    // One that markup declared is taken over once, by its own mode.
+    let declared = element(&mut dom, d, b"div");
+    let own = dom.attach_shadow(declared, CLOSED).ok().unwrap();
+    child(&mut dom, own, b"");
+    dom.set_declarative(own, true).ok().unwrap();
+    assert!(dom.attach_shadow(declared, OPEN) == Err(Exception::NotSupported) && children(&dom, own).len() == 1);
+    assert!(dom.attach_shadow(declared, CLOSED) == Ok(own) && children(&dom, own).len() == 0);
+    assert!(dom.attach_shadow(declared, CLOSED) == Err(Exception::NotSupported));
+    assert!(dom.attach_shadow(d, OPEN) == Err(Exception::InvalidState) && dom.shadow_data(host).err() == Some(Exception::InvalidState));
+}
+
+#[test]
+#[partial]
+fn section_4_2_2_a_shadow_tree_is_a_tree_of_its_own() {
+    let mut dom = Dom::new();
+    let (d, host, root) = hosted(&mut dom, OPEN);
+    let b = body(&dom, d);
+    let inner = child(&mut dom, root, b"");
+    dom.set_attribute(inner, &s(b"id"), s(b"i")).ok().unwrap();
+    let light = child(&mut dom, host, b"");
+    assert!(dom.root(inner) == Ok(root) && dom.shadow_including_root(inner) == Ok(d) && dom.is_connected(inner) == Ok(true));
+    assert!(dom.get_element_by_id(d, &s(b"i")) == Ok(None) && dom.get_element_by_id(root, &s(b"i")) == Ok(Some(inner)));
+    assert!(dom.contains(host, Some(inner)) == Ok(false) && dom.descendant_elements(host).ok().unwrap() == [light]);
+    assert!(dom.shadow_including_subtree(b).ok().unwrap() == [b, host, root, inner, light]);
+    assert!(dom.is_shadow_including_inclusive_ancestor(b, inner) == Ok(true) && dom.is_shadow_including_inclusive_ancestor(inner, host) == Ok(false));
+    assert!(dom.containing_shadow_root(inner) == Ok(Some(root)) && dom.containing_shadow_root(light) == Ok(None));
+    // What would put a host within itself, and a shadow root itself, goes nowhere.
+    assert!(dom.append_child(host, inner) == Err(Exception::HierarchyRequest) && dom.append_child(root, b) == Err(Exception::HierarchyRequest));
+    assert!(dom.insert(root, b, None, false) == Err(Exception::HierarchyRequest) && dom.adopt_node(root, d) == Err(Exception::HierarchyRequest));
+    assert!(dom.append_child(d, root) == Err(Exception::HierarchyRequest));
+}
+
+#[test]
+#[partial]
+fn section_4_2_3_what_is_in_a_shadow_tree_comes_goes_and_is_adopted_with_its_host() {
+    let mut dom = Dom::new();
+    let (d, host, root) = hosted(&mut dom, OPEN);
+    let b = body(&dom, d);
+    let inner = child(&mut dom, root, b"");
+    let light = child(&mut dom, host, b"");
+    dom.take_effects();
+    dom.pre_remove(host, b).ok().unwrap();
+    let mut gone: Vec<NodeId> = Vec::new();
+    for effect in dom.take_effects() {
+        if let Effect::Removed { node, old_ancestor, subtree } = effect {
+            assert!(old_ancestor == b && subtree == host);
+            gone.push(node);
+        }
+    }
+    assert!(gone == [host, root, inner, light] && dom.is_connected(inner) == Ok(false));
+    dom.append_child(host, b).ok().unwrap();
+    let (mut inserted, mut connected): (Vec<NodeId>, Vec<NodeId>) = (Vec::new(), Vec::new());
+    for effect in dom.take_effects() {
+        match effect {
+            Effect::Inserted(node) => inserted.push(node),
+            Effect::Connected(node) => connected.push(node),
+            _ => {}
+        }
+    }
+    assert!(inserted == [host, root, inner, light] && connected == [host, root, inner, light]);
+    let other = html_document(&mut dom);
+    dom.adopt_node(host, other).ok().unwrap();
+    assert!(dom.node_document(inner) == Ok(other) && dom.node_document(root) == Ok(other));
+    // All of it is released together, and not apart.
+    assert!(dom.holder(inner) == Ok(host) && dom.release_tree(root) == Err(Exception::InvalidState));
+    let live = dom.live();
+    assert!(dom.release_tree(host) == Ok(true) && dom.live() == live.saturating_sub(4) && dom.node(inner).err() == Some(Exception::Stale));
+}
+
+#[test]
+#[partial]
+fn section_4_2_3_a_node_moves_into_a_shadow_tree_of_its_document() {
+    let mut dom = Dom::new();
+    let (d, host, root) = hosted(&mut dom, OPEN);
+    let b = body(&dom, d);
+    let p = child(&mut dom, b, b"");
+    assert!(dom.move_before(root, p, None) == Ok(()) && dom.parent(p) == Ok(Some(root)));
+    assert!(dom.move_before(root, host, None) == Err(Exception::HierarchyRequest));
+    let apart = element(&mut dom, d, b"p");
+    assert!(dom.move_before(root, apart, None) == Err(Exception::HierarchyRequest));
+}
+
+#[test]
+#[partial]
+fn the_depth_counts_through_hosts() {
+    let mut dom = Dom::new();
+    let (_, host, root) = hosted(&mut dom, OPEN);
+    assert!(dom.depth(host) == Ok(3) && dom.depth(root) == Ok(4) && dom.height(host) == Ok(2));
+    let mut at = root;
+    while dom.depth(at).ok().unwrap() < MAX_DEPTH {
+        at = child(&mut dom, at, b"");
+    }
+    let document = dom.node_document(host).ok().unwrap();
+    let more = element(&mut dom, document, b"p");
+    assert!(dom.append_child(more, at) == Err(Exception::ResourceLimit) && dom.attach_shadow(at, OPEN) == Err(Exception::ResourceLimit));
+    // A host that has a deep tree goes where there is room for it.
+    let body = body(&dom, document);
+    let below = child(&mut dom, body, b"");
+    assert!(dom.append_child(host, below) == Err(Exception::ResourceLimit) && dom.append_child(host, body) == Ok(host));
+}
+
+#[test]
+#[partial]
+fn section_4_2_2_3_slots_are_assigned_the_children_of_their_names() {
+    let mut dom = Dom::new();
+    let (d, host, root) = hosted(&mut dom, OPEN);
+    let a = child(&mut dom, host, b"");
+    let named = slot(&mut dom, root, b"n");
+    let rest = slot(&mut dom, root, b"");
+    let second = slot(&mut dom, root, b"n");
+    let c = child(&mut dom, host, b"n");
+    let t = text(&mut dom, d, b"t");
+    dom.append_child(t, host).ok().unwrap();
+    let comment = dom.create_comment(d, s(b"c")).ok().unwrap();
+    dom.append_child(comment, host).ok().unwrap();
+    assert!(dom.assigned_nodes(named).ok().unwrap() == [c] && dom.assigned_nodes(rest).ok().unwrap() == [a, t] && dom.assigned_nodes(second).ok().unwrap().len() == 0);
+    assert!(dom.assigned_slot(a, true) == Ok(Some(rest)) && dom.assigned_slot(comment, true) == Ok(None));
+    // In the middle, by another name, and after the first slot of a name went.
+    let between = element(&mut dom, d, b"p");
+    dom.pre_insert(between, host, Some(t)).ok().unwrap();
+    assert!(dom.assigned_nodes(rest).ok().unwrap() == [a, between, t]);
+    dom.set_attribute(a, &s(b"slot"), s(b"n")).ok().unwrap();
+    assert!(dom.assigned_nodes(named).ok().unwrap() == [a, c] && dom.assigned_nodes(rest).ok().unwrap() == [between, t]);
+    dom.pre_remove(named, root).ok().unwrap();
+    assert!(dom.assigned_nodes(second).ok().unwrap() == [a, c] && dom.assigned_nodes(named).ok().unwrap().len() == 0 && dom.assigned_slot(c, false) == Ok(Some(second)));
+    dom.set_attribute(second, &s(b"name"), s(b"m")).ok().unwrap();
+    assert!(dom.assigned_slot(c, false) == Ok(None) && dom.assigned_nodes(second).ok().unwrap().len() == 0);
+    dom.replace_all(None, host).ok().unwrap();
+    assert!(dom.assigned_nodes(rest).ok().unwrap().len() == 0 && dom.assigned_slot(t, false) == Ok(None));
+}
+
+#[test]
+#[partial]
+fn section_4_2_2_5_a_slot_is_signaled_once_as_what_it_shows_changes() {
+    let mut dom = Dom::new();
+    let (_, host, root) = hosted(&mut dom, OPEN);
+    let one = slot(&mut dom, root, b"a");
+    let two = slot(&mut dom, root, b"");
+    dom.take_microtask_request();
+    assert!(dom.take_signaled_slots().len() == 0);
+    let a = child(&mut dom, host, b"a");
+    child(&mut dom, host, b"a");
+    assert!(dom.take_microtask_request() && dom.take_signaled_slots() == [one] && dom.take_signaled_slots().len() == 0);
+    dom.set_attribute(a, &s(b"slot"), s(b"a")).ok().unwrap();
+    assert!(dom.take_signaled_slots().len() == 0);
+    dom.remove_attribute(a, &s(b"slot")).ok().unwrap();
+    assert!(dom.take_signaled_slots() == [one, two]);
+    dom.pre_remove(a, host).ok().unwrap();
+    assert!(dom.take_signaled_slots() == [two]);
+    // The children of a slot that is assigned none are what it shows.
+    let own = child(&mut dom, two, b"");
+    child(&mut dom, one, b"");
+    assert!(dom.take_signaled_slots() == [two]);
+    dom.pre_remove(own, two).ok().unwrap();
+    assert!(dom.take_signaled_slots() == [two]);
+    // One that goes out loses its nodes, and says so.
+    dom.pre_remove(one, root).ok().unwrap();
+    assert!(dom.take_signaled_slots() == [one]);
+}
+
+#[test]
+#[partial]
+fn section_4_2_2_4_slots_are_assigned_by_hand() {
+    let mut dom = Dom::new();
+    let (d, host, root) = hosted(&mut dom, ShadowInit { manual_slots: true, ..OPEN });
+    let one = slot(&mut dom, root, b"");
+    let two = slot(&mut dom, root, b"");
+    let a = child(&mut dom, host, b"");
+    let b = child(&mut dom, host, b"");
+    assert!(dom.assigned_nodes(one).ok().unwrap().len() == 0);
+    dom.assign_slot(one, &[b, a, b]).ok().unwrap();
+    assert!(dom.assigned_nodes(one).ok().unwrap() == [b, a]);
+    dom.assign_slot(two, &[a]).ok().unwrap();
+    assert!(dom.assigned_nodes(one).ok().unwrap() == [b] && dom.assigned_nodes(two).ok().unwrap() == [a]);
+    // One that is no child of the host is assigned once it is and the slots are assigned again.
+    let c = element(&mut dom, d, b"p");
+    dom.assign_slot(one, &[c]).ok().unwrap();
+    assert!(dom.assigned_nodes(one).ok().unwrap().len() == 0 && dom.assigned_slot(b, false) == Ok(None));
+    dom.append_child(c, host).ok().unwrap();
+    dom.assign_slot(two, &[]).ok().unwrap();
+    assert!(dom.assigned_nodes(one).ok().unwrap() == [c] && dom.assigned_nodes(two).ok().unwrap().len() == 0);
+    assert!(dom.assign_slot(host, &[]) == Err(Exception::InvalidState) && dom.assign_slot(one, &[d]) == Err(Exception::InvalidState));
+}
+
+#[test]
+#[partial]
+fn the_flat_tree_has_shadow_trees_and_what_slots_are_assigned() {
+    let mut dom = Dom::new();
+    let (d, host, root) = hosted(&mut dom, OPEN);
+    let b = body(&dom, d);
+    let named = slot(&mut dom, root, b"n");
+    let own = child(&mut dom, named, b"");
+    let left = child(&mut dom, host, b"");
+    assert!(dom.flat_children(host).ok().unwrap() == &[named] && dom.flat_children(named).ok().unwrap() == &[own]);
+    assert!(dom.flat_parent(named) == Ok(Some(host)) && dom.flat_parent(own) == Ok(Some(named)) && dom.flat_parent(left) == Ok(None));
+    assert!(dom.is_in_flat_tree(own) == Ok(true) && dom.is_in_flat_tree(left) == Ok(false));
+    let shown = child(&mut dom, host, b"n");
+    assert!(dom.flat_children(named).ok().unwrap() == &[shown] && dom.flat_parent(shown) == Ok(Some(named)) && dom.flat_parent(own) == Ok(None));
+    assert!(dom.is_in_flat_tree(own) == Ok(false) && dom.is_in_flat_tree(shown) == Ok(true) && dom.flat_children(b).ok().unwrap() == &[host]);
+    // A slot that is a child of another host goes on to what it is assigned.
+    let inside = element(&mut dom, d, b"div");
+    dom.append_child(inside, root).ok().unwrap();
+    let deeper = dom.attach_shadow(inside, CLOSED).ok().unwrap();
+    let last = slot(&mut dom, deeper, b"");
+    dom.append_child(named, inside).ok().unwrap();
+    assert!(dom.assigned_nodes(last).ok().unwrap() == [named] && dom.flattened_nodes(last).ok().unwrap() == [shown]);
+    dom.pre_remove(shown, host).ok().unwrap();
+    assert!(dom.flattened_nodes(last).ok().unwrap() == [own] && dom.assigned_slot(named, true) == Ok(None) && dom.assigned_slot(named, false) == Ok(Some(last)));
+    let apart = slot(&mut dom, b, b"");
+    child(&mut dom, apart, b"");
+    assert!(dom.flattened_nodes(apart).ok().unwrap().len() == 0 && dom.flat_children(apart).ok().unwrap().len() == 1);
+}
+
+#[test]
+#[partial]
+fn section_4_4_a_clone_has_the_shadow_root_that_is_clonable() {
+    let mut dom = Dom::new();
+    let (_, host, root) = hosted(&mut dom, ShadowInit { clonable: true, delegates_focus: true, ..CLOSED });
+    let inner = child(&mut dom, root, b"");
+    child(&mut dom, inner, b"");
+    child(&mut dom, host, b"");
+    dom.set_is(host, Some(s(b"x-h"))).ok().unwrap();
+    for subtree in [false, true] {
+        let copy = dom.clone_node(host, None, subtree).ok().unwrap();
+        let own = dom.shadow_root(copy).ok().unwrap().unwrap();
+        assert!(dom.shadow_data(own).ok().unwrap().init == dom.shadow_data(root).ok().unwrap().init && own != root);
+        assert!(children(&dom, copy).len() == subtree as usize && dom.subtree(own).ok().unwrap().len() == 3);
+        assert!(dom.element(copy).ok().unwrap().is.as_deref() == Some(&s(b"x-h")));
+    }
+    assert!(dom.clone_node(root, None, true) == Err(Exception::NotSupported));
+    let (_, other, _) = hosted(&mut dom, OPEN);
+    let copy = dom.clone_node(other, None, true).ok().unwrap();
+    assert!(dom.shadow_root(copy) == Ok(None));
+}
+
+/// An event's way: at each listener the current target, the target and the related target that it sees, and how many targets `composed_path` has there.
+#[partial]
+fn way(dom: &mut Dom, event: &mut Event, target: NodeId, listened: &[NodeId]) -> Vec<(Target, Option<Target>, Option<Target>, usize)> {
+    for &node in listened {
+        dom.add_event_listener(Target::Node(node), s(b"e"), node as u64, false, None, false, None).ok().unwrap();
+    }
+    let mut out: Vec<(Target, Option<Target>, Option<Target>, usize)> = Vec::new();
+    let mut dispatch = Dispatch::start(dom, event, Target::Node(target), Some(Target::Host(9)), None).ok().unwrap();
+    while dispatch.next(dom, event).is_some() {
+        out.push((event.current_target.unwrap(), event.target, event.related_target, event.composed_path().len()));
+    }
+    for &node in listened {
+        dom.remove_all_event_listeners(Target::Node(node));
+    }
+    out
+}
+
+#[test]
+#[partial]
+fn section_2_9_an_event_crosses_shadow_roots_as_its_listeners_may_see() {
+    let mut dom = Dom::new();
+    let (d, host, root) = hosted(&mut dom, CLOSED);
+    let b = body(&dom, d);
+    let inner = child(&mut dom, root, b"");
+    let (n, h) = (Target::Node(inner), Target::Node(host));
+    let all = [inner, root, host, b];
+    let mut event = Event::new(s(b"e"), true, false, true, 0.0);
+    // Inside, the whole path: inner, root, host, body, html, document, window. Outside, from the host on.
+    assert!(way(&mut dom, &mut event, inner, &all) == [(n, Some(n), None, 7), (Target::Node(root), Some(n), None, 7), (h, Some(h), None, 5), (Target::Node(b), Some(h), None, 5)]);
+    assert!(event.target == Some(h));
+    // The host hears an event that does not bubble, as at a target; one that is not composed stays within.
+    let mut event = Event::new(s(b"e"), false, false, true, 0.0);
+    assert!(way(&mut dom, &mut event, inner, &all) == [(n, Some(n), None, 7), (h, Some(h), None, 5)]);
+    let mut event = Event::new(s(b"e"), true, false, false, 0.0);
+    assert!(way(&mut dom, &mut event, inner, &all) == [(n, Some(n), None, 2), (Target::Node(root), Some(n), None, 2)]);
+    // Nothing that comes after sees what was told in the shadow tree alone.
+    assert!(event.target.is_none());
+    // One that began outside is not composed either, and goes through the shadow tree that its target is slotted in.
+    let place = slot(&mut dom, root, b"");
+    let light = child(&mut dom, host, b"");
+    let mut event = Event::new(s(b"e"), true, false, false, 0.0);
+    let (l, p) = (Target::Node(light), Target::Node(place));
+    assert!(way(&mut dom, &mut event, light, &[light, place, root, host]) == [(l, Some(l), None, 6), (p, Some(l), None, 8), (Target::Node(root), Some(l), None, 8), (h, Some(l), None, 6)]);
+    assert!(event.target == Some(l));
+}
+
+#[test]
+#[partial]
+fn section_2_9_a_related_target_is_the_one_that_a_listener_may_see() {
+    let mut dom = Dom::new();
+    let (d, host, root) = hosted(&mut dom, OPEN);
+    let b = body(&dom, d);
+    let (x, y) = (child(&mut dom, root, b""), child(&mut dom, root, b""));
+    let outside = child(&mut dom, b, b"");
+    let t = |node: NodeId| Some(Target::Node(node));
+    // Between two nodes of one shadow tree the event ends at its root.
+    let mut event = Event::new(s(b"e"), true, false, true, 0.0);
+    event.related_target = t(y);
+    let seen = way(&mut dom, &mut event, x, &[x, root, host, b]);
+    assert!(seen.len() == 2 && at(&seen, 1).2 == t(y) && event.related_target.is_none());
+    let mut event = Event::new(s(b"e"), true, false, true, 0.0);
+    event.related_target = t(x);
+    assert!(way(&mut dom, &mut event, outside, &[outside, b]).iter().all(|seen| seen.2 == t(host)));
+    // From the host into its own tree nothing happened outside.
+    let mut event = Event::new(s(b"e"), true, false, true, 0.0);
+    event.related_target = t(x);
+    assert!(way(&mut dom, &mut event, host, &[host, b]).len() == 0 && event.target.is_none() && !event.dispatching);
+    assert!(dom.retarget(Target::Node(x), Target::Node(y)) == Ok(Target::Node(x)) && dom.retarget(Target::Node(x), Target::Host(1)) == Ok(Target::Node(host)));
 }
