@@ -275,7 +275,7 @@ mutant slot-rename section_4_2_2_3_slots_are_assigned_the_children_of_their_name
 mutant slot-signal-twice section_4_2_2_5_a_slot_is_signaled_once_as_what_it_shows_changes slots.rt 'if self.slots.waiting.insert(slot) {' 'if true {'
 mutant slot-by-hand section_4_2_2_4_slots_are_assigned_by_hand slots.rt 'if self.node(node).map_or(false, |node| node.parent == Some(host)) {' 'if true {'
 mutant slot-given-before section_4_2_2_4_slots_are_assigned_by_hand slots.rt '} else if nodes.iter().any(|node| self.slots.given_to.contains_key(node)) {' '} else if false {'
-mutant slot-other-tree section_4_2_2_4_slots_are_assigned_by_hand slots.rt 'if at != root && !others.contains(&at) {' 'if false {'
+mutant slot-other-tree section_4_2_2_4_slots_are_assigned_by_hand slots.rt '            told.insert(self.root(loser)?);' ''
 mutant flat-unassigned the_flat_tree_has_shadow_trees_and_what_slots_are_assigned slots.rt 'if self.slots.assigned.contains_key(&parent) { None } else { Some(parent) }' 'Some(parent)'
 mutant clone-root section_4_4_a_clone_has_the_shadow_root_that_is_clonable content.rt 'Some(root) => Ok(self.shadow_data(root)?.init.clonable),' 'Some(_) => Ok(true),'
 mutant event-composed section_2_9_an_event_crosses_shadow_roots_as_its_listeners_may_see events.rt 'if !event.composed && first == Some(n) { None }' 'if false { None }'

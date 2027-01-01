@@ -462,28 +462,37 @@ impl Dom {
         for node in self.slots.given.remove(&slot).unwrap_or(Vec::new()) {
             self.slots.given_to.remove(&node);
         }
-        let root = self.root(slot)?;
-        // The other shadow trees whose slots lose a node.
-        let mut others: Vec<NodeId> = Vec::new();
+        // The slots that lose a node, each once.
+        let mut losers: Vec<NodeId> = Vec::new();
+        let mut lost: HashSet<NodeId> = HashSet::new();
         let mut list: Vec<NodeId> = Vec::new();
         for &node in nodes {
             match self.slots.given_to.insert(node, slot) {
                 // It is there twice: the first place counts.
                 Some(before) if before == slot => continue,
-                Some(before) => if let Some(other) = self.slots.given.get_mut(&before) {
-                    other.retain(|&one| one != node);
-                    let at = self.root(before)?;
-                    if at != root && !others.contains(&at) {
-                        others.push(at);
-                    }
+                Some(before) => if lost.insert(before) {
+                    losers.push(before);
                 },
                 None => {}
             }
             list.push(node);
         }
         self.slots.given.insert(slot, list);
-        for other in others {
-            self.assign_tree(other)?;
+        let root = self.root(slot)?;
+        // The trees of those that are not in this one hear of it first.
+        let mut told: HashSet<NodeId> = HashSet::new();
+        for loser in losers {
+            let Some(mut kept) = self.slots.given.remove(&loser) else { continue };
+            let given_to = &self.slots.given_to;
+            kept.retain(|node| given_to.get(node) == Some(&loser));
+            self.slots.given.insert(loser, kept);
+            told.insert(self.root(loser)?);
+        }
+        let mut trees: Vec<NodeId> = told.into_iter().filter(|&tree| tree != root).collect();
+        // A set has no order, and slots are signaled in one.
+        trees.sort_unstable();
+        for tree in trees {
+            self.assign_tree(tree)?;
         }
         self.assign_tree(root)
     }

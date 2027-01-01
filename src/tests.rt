@@ -2596,6 +2596,28 @@ fn many_slots_are_signaled_and_released_in_a_time_that_grows_with_them() {
     assert!(dom.take_signaled_slots().len() == 0);
 }
 
+/// The bound is a time of the same machine at the same moment: with each node looked for in the list it leaves, it would be thousands of times as long.
+#[test]
+#[partial]
+#[unconfined]
+fn many_nodes_go_from_one_slot_to_another_in_a_time_that_grows_with_them() {
+    let mut dom = Dom::with_limit(300_000);
+    let (_, host, root) = hosted(&mut dom, ShadowInit { manual_slots: true, ..OPEN });
+    let (one, two) = (slot(&mut dom, root, b""), slot(&mut dom, root, b""));
+    let mut nodes: Vec<NodeId> = Vec::new();
+    for _ in 0..100_000 {
+        nodes.push(child(&mut dom, host, b""));
+    }
+    let start = std::time::Instant::now();
+    dom.assign_slot(one, &nodes).ok().unwrap();
+    let given = start.elapsed();
+    let start = std::time::Instant::now();
+    dom.assign_slot(two, &nodes).ok().unwrap();
+    let moved = start.elapsed();
+    println!("100,000 nodes given: {} ms; given to another slot: {} ms", given.as_millis(), moved.as_millis());
+    assert!(dom.assigned_nodes(one).ok().unwrap().len() == 0 && dom.assigned_nodes(two).ok().unwrap() == nodes && moved.as_millis() < given.as_millis() * 30 + 300);
+}
+
 #[test]
 #[partial]
 fn section_4_2_2_4_slots_are_assigned_by_hand() {
