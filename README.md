@@ -524,6 +524,7 @@ impl Dom {
 }
 impl Dispatch {
     pub fn start(dom: &Dom, event: &mut Event, target: Target, window: Option<Target>, shown: Option<Target>) -> Result<Dispatch, Exception>;
+    pub fn is_in_shadow_tree(&self) -> bool;
     pub fn next(&mut self, dom: &mut Dom, event: &mut Event) -> Option<Listener>;
 }
 ```

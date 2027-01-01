@@ -341,6 +341,10 @@ impl Dom {
                 } else {
                     self.assign_tree(root)?;
                 }
+            } else if nodes.iter().any(|node| self.slots.given_to.contains_key(node)) {
+                // What a slot was given before is its own once it is here. The standard leaves it until the next assignment; browsers do not, and
+                // the web platform's tests ask for it.
+                self.assign_tree(root)?;
             }
         }
         let root = self.root(parent)?;
@@ -443,7 +447,8 @@ impl Dom {
         Ok(())
     }
 
-    /// `slot.assign(...nodes)`: the slot's nodes in a shadow tree whose slots are assigned by hand, those of them that are children of its host.
+    /// `slot.assign(...nodes)`: the slot's nodes in a shadow tree whose slots are assigned by hand, those of them that are children of its host. The
+    /// others are the slot's once they are, unless another slot is given them.
     /// InvalidState if `slot` is no slot or one of the nodes neither an element nor a text.
     pub fn assign_slot(&mut self, slot: NodeId, nodes: &[NodeId]) -> Result<(), Exception> {
         if !self.is_slot(slot)? {
@@ -457,6 +462,9 @@ impl Dom {
         for node in self.slots.given.remove(&slot).unwrap_or(Vec::new()) {
             self.slots.given_to.remove(&node);
         }
+        let root = self.root(slot)?;
+        // The other shadow trees whose slots lose a node.
+        let mut others: Vec<NodeId> = Vec::new();
         let mut list: Vec<NodeId> = Vec::new();
         for &node in nodes {
             match self.slots.given_to.insert(node, slot) {
@@ -464,13 +472,19 @@ impl Dom {
                 Some(before) if before == slot => continue,
                 Some(before) => if let Some(other) = self.slots.given.get_mut(&before) {
                     other.retain(|&one| one != node);
+                    let at = self.root(before)?;
+                    if at != root && !others.contains(&at) {
+                        others.push(at);
+                    }
                 },
                 None => {}
             }
             list.push(node);
         }
         self.slots.given.insert(slot, list);
-        let root = self.root(slot)?;
+        for other in others {
+            self.assign_tree(other)?;
+        }
         self.assign_tree(root)
     }
 

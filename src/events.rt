@@ -49,6 +49,8 @@ pub struct PathItem {
     pub related_target: Option<Target>,
     /// Whether it is the root of a closed shadow tree, or a slot in one that the item before it is assigned to.
     pub root_of_closed_tree: bool,
+    /// Whether the invocation target is in a shadow tree, or its root, as the path is made.
+    pub in_shadow_tree: bool,
     pub slot_in_closed_tree: bool,
 }
 
@@ -435,7 +437,8 @@ impl Dom {
             },
             Target::Host(_) => false,
         };
-        Ok(PathItem { invocation_target: target, shadow_adjusted_target: seen, related_target, root_of_closed_tree, slot_in_closed_tree })
+        let in_shadow_tree = self.has_shadow_roots() && self.is_hidden(Some(target))?;
+        Ok(PathItem { invocation_target: target, shadow_adjusted_target: seen, related_target, root_of_closed_tree, in_shadow_tree, slot_in_closed_tree })
     }
 
     /// The path of an event at `target`, which `seen` stands for; empty where the event is not to be told, as its related target is the same outside a shadow tree.
@@ -487,6 +490,8 @@ pub struct Dispatch {
     position: usize,
     /// The target whose listeners are being called.
     current: Target,
+    /// Whether it was in a shadow tree when the dispatch began.
+    hidden: bool,
     /// Whether they are called for the capturing pass.
     capturing: bool,
     /// The ids of its listeners when it was invoked, and which is next.
@@ -528,6 +533,7 @@ impl Dispatch {
         Ok(Dispatch {
             position: 0,
             current: target,
+            hidden: false,
             capturing: true,
             snapshot: Vec::new(),
             at: 0,
@@ -535,6 +541,12 @@ impl Dispatch {
             original: None,
             clears,
         })
+    }
+
+    /// Whether the target of the listener that `next` gave was in a shadow tree when the dispatch began. The event is then not the window's
+    /// current one while that listener runs, `window.event` ("inner invoke").
+    pub fn is_in_shadow_tree(&self) -> bool {
+        self.hidden
     }
 
     /// The next listener to call, its phase and current target set on the event; None once the dispatch has ended.
@@ -627,7 +639,7 @@ impl Dispatch {
             if !capturing && !at_target && !event.bubbles {
                 continue;
             }
-            let current = item.invocation_target;
+            let (current, hidden) = (item.invocation_target, item.in_shadow_tree);
             // What is seen here: the target of this tree, or of one around it.
             let related_target = item.related_target;
             let mut target = None;
@@ -642,6 +654,7 @@ impl Dispatch {
                 continue;
             }
             self.current = current;
+            self.hidden = hidden;
             self.capturing = capturing;
             event.event_phase = if at_target {
                 AT_TARGET

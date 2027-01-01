@@ -2601,6 +2601,7 @@ fn many_slots_are_signaled_and_released_in_a_time_that_grows_with_them() {
 fn section_4_2_2_4_slots_are_assigned_by_hand() {
     let mut dom = Dom::new();
     let (d, host, root) = hosted(&mut dom, ShadowInit { manual_slots: true, ..OPEN });
+    let d_body = body(&dom, d);
     let one = slot(&mut dom, root, b"");
     let two = slot(&mut dom, root, b"");
     let a = child(&mut dom, host, b"");
@@ -2610,13 +2611,21 @@ fn section_4_2_2_4_slots_are_assigned_by_hand() {
     assert!(dom.assigned_nodes(one).ok().unwrap() == [b, a]);
     dom.assign_slot(two, &[a]).ok().unwrap();
     assert!(dom.assigned_nodes(one).ok().unwrap() == [b] && dom.assigned_nodes(two).ok().unwrap() == [a]);
-    // One that is no child of the host is assigned once it is and the slots are assigned again.
+    // One that is no child of the host is assigned once it is.
     let c = element(&mut dom, d, b"p");
-    dom.assign_slot(one, &[c]).ok().unwrap();
-    assert!(dom.assigned_nodes(one).ok().unwrap().len() == 0 && dom.assigned_slot(b, false) == Ok(None));
+    dom.assign_slot(one, &[c, b]).ok().unwrap();
+    assert!(dom.assigned_nodes(one).ok().unwrap() == [b] && dom.assigned_slot(c, false) == Ok(None));
     dom.append_child(c, host).ok().unwrap();
-    dom.assign_slot(two, &[]).ok().unwrap();
-    assert!(dom.assigned_nodes(one).ok().unwrap() == [c] && dom.assigned_nodes(two).ok().unwrap().len() == 0);
+    assert!(dom.assigned_nodes(one).ok().unwrap() == [c, b] && dom.assigned_slot(c, false) == Ok(Some(one)));
+    // One that a slot of another tree is given is none of this one's any more, which both hear of.
+    let other = child(&mut dom, d_body, b"");
+    let far = dom.attach_shadow(other, ShadowInit { manual_slots: true, ..OPEN }).ok().unwrap();
+    let third = slot(&mut dom, far, b"");
+    dom.take_signaled_slots();
+    dom.assign_slot(third, &[c]).ok().unwrap();
+    assert!(dom.assigned_nodes(one).ok().unwrap() == [b] && dom.assigned_slot(c, false) == Ok(None) && dom.take_signaled_slots() == [one]);
+    dom.append_child(c, other).ok().unwrap();
+    assert!(dom.assigned_nodes(third).ok().unwrap() == [c] && dom.take_signaled_slots() == [third]);
     assert!(dom.assign_slot(host, &[]) == Err(Exception::InvalidState) && dom.assign_slot(one, &[d]) == Err(Exception::InvalidState));
 }
 
@@ -2715,6 +2724,27 @@ fn section_2_9_an_event_crosses_shadow_roots_as_its_listeners_may_see() {
     let (l, p) = (Target::Node(light), Target::Node(place));
     assert!(way(&mut dom, &mut event, light, &[light, place, root, host]) == [(l, Some(l), None, 6), (p, Some(l), None, 8), (Target::Node(root), Some(l), None, 8), (h, Some(l), None, 6)]);
     assert!(event.target == Some(l));
+}
+
+#[test]
+#[partial]
+fn section_2_9_a_target_is_in_a_shadow_tree_as_it_was_when_the_dispatch_began() {
+    let mut dom = Dom::new();
+    let (_, host, root) = hosted(&mut dom, OPEN);
+    let inner = child(&mut dom, root, b"");
+    for target in [inner, root, host] {
+        dom.add_event_listener(Target::Node(target), s(b"e"), 1, false, None, false, None).ok().unwrap();
+    }
+    let mut event = Event::new(s(b"e"), true, false, true, 0.0);
+    let mut dispatch = Dispatch::start(&dom, &mut event, Target::Node(inner), Some(Target::Host(1)), None).ok().unwrap();
+    dom.add_event_listener(Target::Host(1), s(b"e"), 1, false, None, false, None).ok().unwrap();
+    for (target, wanted) in [(Target::Node(inner), true), (Target::Node(root), true), (Target::Node(host), false), (Target::Host(1), false)] {
+        assert!(dispatch.next(&mut dom, &mut event).is_some() && event.current_target == Some(target) && dispatch.is_in_shadow_tree() == wanted);
+        if target == Target::Node(inner) {
+            // Where it goes meanwhile says nothing.
+            dom.remove(inner, false).ok().unwrap();
+        }
+    }
 }
 
 #[test]
