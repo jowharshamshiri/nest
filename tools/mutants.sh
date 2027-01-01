@@ -118,7 +118,7 @@ mutant replace-reference section_4_2_3_removing_and_replacing_leave_their_record
         }
         let previous' '        let previous'
 mutant replace-all-record section_4_2_3_removing_and_replacing_leave_their_records mutate.rt 'self.queue_tree_record(parent, &added, &removed, None, None)?;' 'self.queue_tree_record(parent, &added, &[], None, None)?;'
-mutant move-root section_4_2_3_a_move_neither_removes_nor_inserts mutate.rt 'if self.root(parent)? != self.root(node)? {' 'if false {'
+mutant move-root section_4_2_3_a_move_neither_removes_nor_inserts mutate.rt 'if self.shadow_including_root(parent)? != self.shadow_including_root(node)? {' 'if false {'
 mutant move-records section_4_2_3_a_move_neither_removes_nor_inserts mutate.rt 'self.queue_tree_record(old_parent, &moved[..0], &moved, old_previous, old_next)?;' 'self.queue_tree_record(old_parent, &moved[..0], &moved, None, None)?;'
 mutant move-itself section_4_2_3_a_move_neither_removes_nor_inserts mutate.rt '        if reference == Some(node) {
             reference = self.next_sibling(node)?;
@@ -262,6 +262,24 @@ mutant observer-pending observers_and_iterators_are_given_back observe.rt '     
 ' '        let _ = pending;
 '
 mutant data-after section_4_10_and_4_11_data_is_counted_in_code_units content.rt 'after.get(count..)' 'after.get(0..)'
+
+# Shadow trees.
+mutant shadow-any-host section_4_8_a_shadow_root_is_attached_once_to_elements_that_may_have_one slots.rt 'HOSTS.iter().any(|known| name::is(&element.local, known))' 'true'
+mutant shadow-twice section_4_8_a_shadow_root_is_attached_once_to_elements_that_may_have_one slots.rt 'if !known.declarative || known.init.is_open != init.is_open {' 'if false {'
+mutant shadow-disconnected section_4_2_2_a_shadow_tree_is_a_tree_of_its_own node.rt 'let root = self.shadow_including_root(id)?;' 'let root = self.root(id)?;'
+mutant shadow-effects section_4_2_3_what_is_in_a_shadow_tree_comes_goes_and_is_adopted_with_its_host mutate.rt 'let descendants = self.shadow_including_subtree(root)?;' 'let descendants = self.subtree(root)?;'
+mutant shadow-move section_4_2_3_a_node_moves_into_a_shadow_tree_of_its_document mutate.rt 'if self.shadow_including_root(parent)? != self.shadow_including_root(node)? {' 'if self.root(parent)? != self.root(node)? {'
+mutant shadow-depth the_depth_counts_through_hosts slots.rt 'if name::sum_capped(self.depth(host)?, 1) > MAX_DEPTH {' 'if false {'
+mutant slot-last-name section_4_2_2_3_slots_are_assigned_the_children_of_their_names slots.rt 'for &slot in slots.iter().rev() {' 'for &slot in slots.iter() {'
+mutant slot-rename section_4_2_2_3_slots_are_assigned_the_children_of_their_names slots.rt 'name::is(local, b"name") && self.is_slot(element)?' 'false'
+mutant slot-signal-twice section_4_2_2_5_a_slot_is_signaled_once_as_what_it_shows_changes slots.rt 'if !self.slots.signaled.contains(&slot) {' 'if true {'
+mutant slot-by-hand section_4_2_2_4_slots_are_assigned_by_hand slots.rt 'if self.node(node).map_or(false, |node| node.parent == Some(host)) {' 'if true {'
+mutant flat-unassigned the_flat_tree_has_shadow_trees_and_what_slots_are_assigned slots.rt 'if self.slots.assigned.contains_key(&parent) { None } else { Some(parent) }' 'Some(parent)'
+mutant clone-root section_4_4_a_clone_has_the_shadow_root_that_is_clonable content.rt 'Some(root) => Ok(self.shadow_data(root)?.init.clonable),' 'Some(_) => Ok(true),'
+mutant event-composed section_2_9_an_event_crosses_shadow_roots_as_its_listeners_may_see events.rt 'if !event.composed && first == Some(n) { None }' 'if false { None }'
+mutant event-target section_2_9_an_event_crosses_shadow_roots_as_its_listeners_may_see events.rt 'path.push(self.path_item(parent, Some(parent), related, slot_in_closed_tree)?);' 'path.push(self.path_item(parent, None, related, slot_in_closed_tree)?);'
+mutant event-closed section_2_9_an_event_crosses_shadow_roots_as_its_listeners_may_see events.rt 'Kind::ShadowRoot(data) => !data.init.is_open,' 'Kind::ShadowRoot(_) => false,'
+mutant event-related section_2_9_a_related_target_is_the_one_that_a_listener_may_see events.rt '} else if related == Some(parent) {' '} else if false {'
 
 [ ${#names[@]} -gt 0 ] || { echo "error: no mutant has such a name" >&2; exit 1; }
 status=0

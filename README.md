@@ -1,6 +1,6 @@
 # nest
 
-The node tree of the DOM Standard, with its events and mutation observers, for a program that has no browser. It makes documents, elements, attributes
+The node tree of the DOM Standard, with its shadow trees, events and mutation observers, for a program that has no browser. It makes documents, elements, attributes
 and text, and it changes, searches and walks them as the DOM's methods do.
 
 ```rattle
@@ -58,6 +58,7 @@ the standard it is. [Every call](#every-call) lists them with their arguments.
 | [`content`](#content) | Attributes, text, cloning, and what HTML keeps with an element |
 | [`attr`](#attr) | `Attr` nodes |
 | [`query`](#query) | Finding and comparing nodes, and selectors by your `Matcher` |
+| [`slots`](#slots) | Shadow roots, slots, and the flat tree |
 | [`tokens`](#tokens) | `classList` and its like, and `dataset` |
 | [`pi`](#pi) | The attributes of a processing instruction |
 | [`traversal`](#traversal) | NodeIterator and TreeWalker |
@@ -74,6 +75,7 @@ nest calls no code of yours but a `Matcher` and the filter of `elements_named`, 
 - **Observers** collect records. When `take_microtask_request` is true, plan a notification. In it, `begin_notify` gives the observers to call, and
   `take_records` what each is told: call it unless there are no records. When a program needs an observer no more, `drop_observer` gives it back.
 - **Filters** of traversals: a traversal gives one node at a time as `Step::Filter`, and goes on from your answer until `Step::Done`.
+- **Slots** whose nodes changed are signaled. When `take_microtask_request` is true, `take_signaled_slots` gives them after the observers: fire `slotchange` at each.
 - **Effects** are the steps that other standards add to a change: a node was inserted, connected, removed, moved or adopted, an attribute or the data changed.
   `take_effects` gives them in the standard's order. They are kept until you take them, so take them now and then even if you need none.
 
@@ -87,6 +89,13 @@ at once, in time that grows with `n log n`, where `append_attribute` goes over t
 **A namespace's URL is kept once in a store,** however many elements and attributes are in it and whoever gave it. `Namespace::Other` holds a `Url`, which is read by
 `as_slice()` and which `Namespace::from_url` alone makes. A program that makes many nodes in one namespace gets it from `dom.namespace(url)` once and clones it: the
 URL is then not read again. One that nothing uses any more goes when as much has been added as was there, so for a while a store has up to twice what it needs.
+
+**A shadow tree is a tree of its own.** Its root is no child of the host, so `subtree`, `root`, `query_selector` and the like stay in the tree that they are given. What goes
+through hosts says so in its name, as `shadow_including_root` does; `is_connected`, the effects of a change, an event's path, adopting and releasing go through them too. `flat_parent`
+and `flat_children` walk the tree that a page is shown by, with each slot's nodes in the slot. A store that never had a shadow root spends no time on slots.
+
+**Custom elements are yours to define.** nest keeps of an element its `is` value (`set_is`) and whether its state is "custom" (`set_custom`), from which `is_defined` answers `:defined`.
+It has no registry, and calls no constructor.
 
 **HTML's own state.** A few facts about an element have to be right as soon as a change is done, so nest keeps them:
 
@@ -119,14 +128,16 @@ taken the nodes that they were given out of their parents, as the standard says.
 
 - **Nodes:** 100,000 that are not released, or as many as `Dom::with_limit` says. An `Attr` and a template's contents count, and each document with templates
   has a second, inert document for those contents.
-- **Depth:** a node has at most 256 ancestors.
+- **Depth:** a node has at most 256 ancestors, hosts and their ancestors among them: a shadow root is one deeper than its host.
 - **No limit** on names, the URLs of namespaces, text, attributes, listeners, observers, records and effects: they are as many as you make.
-- **Memory:** a node that you no longer need stays until `release_tree`. That releases the whole tree of a root, with its `Attr` nodes, listeners, registrations and
+- **Memory:** a node that you no longer need stays until `release_tree`. That releases the whole tree of a root, with its `Attr` nodes, shadow trees, listeners, registrations and
   iterators, and with a document also its inert one. A document stays while nodes of other trees belong to it, and `release_tree` gives false. An inert one that
   outlives its document so is the `node_document` of those nodes: release it after them. An observer stays until `drop_observer`, an iterator until
   `drop_node_iterator` or the end of its root.
 - **Time:** most calls go over the subtree that they are given, and up its ancestors. A change also goes over all registrations of observers, and a removal over
   all iterators. `get_element_by_id` looks only at elements whose `id` or `name` has that value. Every other list goes over the whole subtree.
+- **Slots:** a change among a host's children goes over all of them and the slots of its shadow tree, except for children that come last, for which it goes over the slots. A slot that
+  comes or goes has the slots of its tree found again.
 - **Many children:** they are a plain list, so putting a node before the others, or taking the first away, moves the rest along. Taking all children out, or
   putting a fragment in, moves them once. On one ordinary machine, with 100,000 children:
 
@@ -189,6 +200,7 @@ impl ScriptState {
 }
 impl Element {
     pub fn is_html(&self, local: &[u8]) -> bool;
+    pub fn is_defined(&self) -> bool;
     pub fn is_script(&self) -> bool;
     pub fn qualified_name(&self) -> DomString;
 }
@@ -198,6 +210,7 @@ impl Node {
     pub fn is_text(&self) -> bool;
     pub fn is_document(&self) -> bool;
     pub fn is_doctype(&self) -> bool;
+    pub fn is_shadow_root(&self) -> bool;
     pub fn is_attr(&self) -> bool;
     pub fn is_fragment(&self) -> bool;
     pub fn is_character_data(&self) -> bool;
@@ -347,6 +360,9 @@ impl Dom {
     pub fn set_duplicate_attribute(&mut self, element: NodeId) -> Result<(), Exception>;
     pub fn set_script_state(&mut self, element: NodeId, state: ScriptState) -> Result<(), Exception>;
     pub fn set_form_owner(&mut self, element: NodeId, form: Option<NodeId>) -> Result<(), Exception>;
+    pub fn set_is(&mut self, element: NodeId, is: Option<DomString>) -> Result<(), Exception>;
+    pub fn set_custom(&mut self, element: NodeId, is_custom: bool) -> Result<(), Exception>;
+    pub fn set_prefix(&mut self, element: NodeId, prefix: Option<DomString>) -> Result<(), Exception>;
 }
 ```
 
@@ -399,6 +415,34 @@ impl Dom {
     pub fn closest<M: Matcher>(&self, element: NodeId, matcher: &M) -> Result<Option<NodeId>, Exception>;
 }
 pub fn ordered_set(text: &[u16]) -> Vec<DomString>;
+```
+
+### `slots`
+
+Shadow roots, which are `Kind::ShadowRoot`, their slots, and the flat tree.
+
+```rattle
+impl Dom {
+    pub fn attach_shadow(&mut self, host: NodeId, init: ShadowInit) -> Result<NodeId, Exception>;
+    pub fn shadow_root(&self, element: NodeId) -> Result<Option<NodeId>, Exception>;
+    pub fn shadow_data(&self, root: NodeId) -> Result<&ShadowRoot, Exception>;
+    pub fn set_declarative(&mut self, root: NodeId, declarative: bool) -> Result<(), Exception>;
+    pub fn set_for_internals(&mut self, root: NodeId, available: bool) -> Result<(), Exception>;
+    pub fn host(&self, node: NodeId) -> Result<Option<NodeId>, Exception>;
+    pub fn containing_shadow_root(&self, node: NodeId) -> Result<Option<NodeId>, Exception>;
+    pub fn shadow_including_root(&self, node: NodeId) -> Result<NodeId, Exception>;
+    pub fn is_shadow_including_inclusive_ancestor(&self, ancestor: NodeId, node: NodeId) -> Result<bool, Exception>;
+    pub fn shadow_including_subtree(&self, root: NodeId) -> Result<Vec<NodeId>, Exception>;
+    pub fn is_slot(&self, node: NodeId) -> Result<bool, Exception>;
+    pub fn take_signaled_slots(&mut self) -> Vec<NodeId>;
+    pub fn assign_slot(&mut self, slot: NodeId, nodes: &[NodeId]) -> Result<(), Exception>;
+    pub fn assigned_slot(&self, node: NodeId, open: bool) -> Result<Option<NodeId>, Exception>;
+    pub fn assigned_nodes(&self, slot: NodeId) -> Result<Vec<NodeId>, Exception>;
+    pub fn flattened_nodes(&self, slot: NodeId) -> Result<Vec<NodeId>, Exception>;
+    pub fn flat_parent(&self, node: NodeId) -> Result<Option<NodeId>, Exception>;
+    pub fn flat_children(&self, node: NodeId) -> Result<&Vec<NodeId>, Exception>;
+    pub fn is_in_flat_tree(&self, node: NodeId) -> Result<bool, Exception>;
+}
 ```
 
 ### `tokens`
@@ -470,6 +514,7 @@ impl Event {
     pub fn composed_path(&self) -> Vec<Target>;
 }
 impl Dom {
+    pub fn retarget(&self, a: Target, b: Target) -> Result<Target, Exception>;
     pub fn default_passive(&self, event_type: &[u16], target: Target, body: Option<NodeId>) -> Result<bool, Exception>;
     pub fn add_event_listener(&mut self, target: Target, event_type: DomString, callback: u64, capture: bool, passive: Option<bool>, once: bool, body: Option<NodeId>) -> Result<Option<u64>, Exception>;
     pub fn remove_event_listener(&mut self, target: Target, event_type: &[u16], callback: u64, capture: bool);
@@ -530,13 +575,14 @@ pub fn is_valid_namespace_prefix(name: &[u16]) -> bool;
 pub fn is_valid_attribute_local_name(name: &[u16]) -> bool;
 pub fn is_valid_element_local_name(name: &[u16]) -> bool;
 pub fn is_valid_doctype_name(name: &[u16]) -> bool;
+pub fn is_valid_custom_element_name(name: &[u16]) -> bool;
 pub fn validate_and_extract(namespace: Option<&[u16]>, qualified: &[u16], context: Context) -> Result<Extracted, NameError>;
 pub fn qualified_name(prefix: &Option<DomString>, local: &[u16]) -> DomString;
 ```
 
 ## What it does not do
 
-- **Shadow trees, slots and custom elements, ranges and selections, `AbortController`, XPath and XSLT.**
+- **A registry of custom elements** and their reactions, **ranges and selections, `AbortController`, XPath and XSLT.**
 - **Reading or writing HTML or XML,** and reading selectors: `Matcher` takes yours.
 - **Live collections:** a list is made when you ask for it.
 - **Running scripts,** or any default action of an event.

@@ -10,7 +10,7 @@
 use nest::api::{self, NodeOrString};
 use nest::events::{Dispatch, Event, Target};
 use nest::name::{self, Context, DomString, Namespace};
-use nest::node::{Attribute, Dom, Exception, Mode, NodeId, ScriptState};
+use nest::node::{Attribute, Dom, Exception, Mode, NodeId, ScriptState, ShadowInit};
 use nest::observe::Init;
 use nest::pi;
 use nest::query::{self, Matcher};
@@ -305,11 +305,41 @@ pub fn traverse(dom: &mut Dom, root: NodeId, show: u32) -> Result<Option<NodeId>
     }
 }
 
+/// A host with a shadow tree, and all that asks of them.
+pub fn shadows(dom: &mut Dom, page: NodeId) -> Result<usize, Exception> {
+    let host = dom.create_element(page, Namespace::Html, None, name::ascii(b"x-host"))?;
+    let child = dom.create_element(page, Namespace::Html, None, name::ascii(b"b"))?;
+    dom.insert(child, host, None, false)?;
+    let init = ShadowInit { is_open: true, delegates_focus: false, manual_slots: true, clonable: true, serializable: false };
+    let root = dom.attach_shadow(host, init)?;
+    dom.set_declarative(root, true)?;
+    dom.set_for_internals(root, true)?;
+    let slot = dom.create_element(page, Namespace::Html, None, name::ascii(b"slot"))?;
+    dom.insert(slot, root, None, false)?;
+    dom.assign_slot(slot, &[child])?;
+    dom.set_is(host, Some(name::ascii(b"x-other")))?;
+    dom.set_custom(host, dom.shadow_data(root)?.declarative)?;
+    dom.set_prefix(host, None)?;
+    let mut size = dom.take_signaled_slots().len().saturating_add(dom.assigned_nodes(slot)?.len());
+    size = size.saturating_add(dom.flattened_nodes(slot)?.len()).saturating_add(dom.flat_children(host)?.len());
+    size = size.saturating_add(dom.shadow_including_subtree(host)?.len());
+    let same = [
+        dom.shadow_root(host)? == Some(root), dom.host(root)? == Some(host), dom.containing_shadow_root(slot)? == Some(root),
+        dom.shadow_including_root(slot)? == host, dom.is_shadow_including_inclusive_ancestor(host, slot)?, dom.is_slot(slot)?,
+        dom.assigned_slot(child, true)? == Some(slot), dom.flat_parent(child)? == Some(slot), dom.is_in_flat_tree(child)?,
+        dom.element(host)?.is_defined(), dom.node(root)?.is_shadow_root(), dom.retarget(Target::Node(slot), Target::Node(host))? == Target::Node(host),
+    ];
+    for is_so in same {
+        size = size.saturating_add(is_so as usize);
+    }
+    Ok(size)
+}
+
 /// Every check of a name.
 pub fn names(text: &[u16]) -> usize {
     let checks = [
         name::is_valid_namespace_prefix(text), name::is_valid_attribute_local_name(text), name::is_valid_element_local_name(text),
-        name::is_valid_doctype_name(text), api::is_xml_name(text), name::is(text, b"x"),
+        name::is_valid_doctype_name(text), name::is_valid_custom_element_name(text), api::is_xml_name(text), name::is(text, b"x"),
         name::equal_ignoring_ascii_case(text, &name::ascii_uppercase(text)),
     ];
     let mut size = checks.len();
