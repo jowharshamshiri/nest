@@ -2615,7 +2615,7 @@ fn many_nodes_go_from_one_slot_to_another_in_a_time_that_grows_with_them() {
     dom.assign_slot(two, &nodes).ok().unwrap();
     let moved = start.elapsed();
     println!("100,000 nodes given: {} ms; given to another slot: {} ms", given.as_millis(), moved.as_millis());
-    assert!(dom.assigned_nodes(one).ok().unwrap().len() == 0 && dom.assigned_nodes(two).ok().unwrap() == nodes && moved.as_millis() < given.as_millis() * 30 + 300);
+    assert!(dom.assigned_nodes(one).ok().unwrap().len() == 0 && dom.assigned_nodes(two).ok().unwrap() == nodes && moved.as_millis() < given.as_millis().saturating_mul(30).saturating_add(300));
 }
 
 #[test]
