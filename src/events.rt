@@ -611,7 +611,8 @@ impl Dispatch {
     }
 
     /// Goes to the next item of the path that is invoked ("invoke"): capturing from the outside in, then bubbling from the
-    /// inside out. False at the end of the path.
+    /// inside out. False at the end of the path, to which an event that is stopped goes too, telling nobody: it has the targets
+    /// of the last item then.
     fn invoke_next(&mut self, dom: &Dom, event: &mut Event) -> bool {
         let count = event.path.len();
         self.snapshot = Vec::new();
@@ -619,9 +620,6 @@ impl Dispatch {
         self.found = false;
         for position in self.position..count.saturating_mul(2) {
             self.position = position.saturating_add(1);
-            if event.stop_propagation {
-                return false;
-            }
             let capturing = position < count;
             let index = if capturing { count - 1 - position } else { position - count };
             let Some(item) = event.path.get(index) else { return false };
@@ -629,8 +627,7 @@ impl Dispatch {
             if !capturing && !at_target && !event.bubbles {
                 continue;
             }
-            self.current = item.invocation_target;
-            self.capturing = capturing;
+            let current = item.invocation_target;
             // What is seen here: the target of this tree, or of one around it.
             let related_target = item.related_target;
             let mut target = None;
@@ -641,6 +638,11 @@ impl Dispatch {
             }
             event.target = target;
             event.related_target = related_target;
+            if event.stop_propagation {
+                continue;
+            }
+            self.current = current;
+            self.capturing = capturing;
             event.event_phase = if at_target {
                 AT_TARGET
             } else if capturing {

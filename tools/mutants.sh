@@ -272,13 +272,17 @@ mutant shadow-move section_4_2_3_a_node_moves_into_a_shadow_tree_of_its_document
 mutant shadow-depth the_depth_counts_through_hosts slots.rt 'if name::sum_capped(self.depth(host)?, 1) > MAX_DEPTH {' 'if false {'
 mutant slot-last-name section_4_2_2_3_slots_are_assigned_the_children_of_their_names slots.rt 'for &slot in slots.iter().rev() {' 'for &slot in slots.iter() {'
 mutant slot-rename section_4_2_2_3_slots_are_assigned_the_children_of_their_names slots.rt 'name::is(local, b"name") && self.is_slot(element)?' 'false'
-mutant slot-signal-twice section_4_2_2_5_a_slot_is_signaled_once_as_what_it_shows_changes slots.rt 'if !self.slots.signaled.contains(&slot) {' 'if true {'
+mutant slot-signal-twice section_4_2_2_5_a_slot_is_signaled_once_as_what_it_shows_changes slots.rt 'if self.slots.waiting.insert(slot) {' 'if true {'
 mutant slot-by-hand section_4_2_2_4_slots_are_assigned_by_hand slots.rt 'if self.node(node).map_or(false, |node| node.parent == Some(host)) {' 'if true {'
 mutant flat-unassigned the_flat_tree_has_shadow_trees_and_what_slots_are_assigned slots.rt 'if self.slots.assigned.contains_key(&parent) { None } else { Some(parent) }' 'Some(parent)'
 mutant clone-root section_4_4_a_clone_has_the_shadow_root_that_is_clonable content.rt 'Some(root) => Ok(self.shadow_data(root)?.init.clonable),' 'Some(_) => Ok(true),'
 mutant event-composed section_2_9_an_event_crosses_shadow_roots_as_its_listeners_may_see events.rt 'if !event.composed && first == Some(n) { None }' 'if false { None }'
 mutant event-target section_2_9_an_event_crosses_shadow_roots_as_its_listeners_may_see events.rt 'path.push(self.path_item(parent, Some(parent), related, slot_in_closed_tree)?);' 'path.push(self.path_item(parent, None, related, slot_in_closed_tree)?);'
 mutant event-closed section_2_9_an_event_crosses_shadow_roots_as_its_listeners_may_see events.rt 'Kind::ShadowRoot(data) => !data.init.is_open,' 'Kind::ShadowRoot(_) => false,'
+mutant event-stopped section_2_9_a_stopped_event_has_the_targets_that_the_outermost_may_see events.rt '            if event.stop_propagation {
+                continue;' '            if event.stop_propagation {
+                return false;'
+mutant slot-forgotten many_slots_are_signaled_and_released_in_a_time_that_grows_with_them slots.rt '            self.waiting.remove(&node);' ''
 mutant event-related section_2_9_a_related_target_is_the_one_that_a_listener_may_see events.rt '} else if related == Some(parent) {' '} else if false {'
 
 [ ${#names[@]} -gt 0 ] || { echo "error: no mutant has such a name" >&2; exit 1; }

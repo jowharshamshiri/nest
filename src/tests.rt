@@ -2562,6 +2562,38 @@ fn section_4_2_2_5_a_slot_is_signaled_once_as_what_it_shows_changes() {
     // One that goes out loses its nodes, and says so.
     dom.pre_remove(one, root).ok().unwrap();
     assert!(dom.take_signaled_slots() == [one]);
+    // The slots that stay are assigned first, and then those that went out.
+    let (first, last) = (slot(&mut dom, root, b"n"), slot(&mut dom, root, b"n"));
+    let named = child(&mut dom, host, b"n");
+    assert!(dom.take_signaled_slots() == [first]);
+    dom.pre_remove(first, root).ok().unwrap();
+    assert!(dom.take_signaled_slots() == [last, first] && dom.assigned_slot(named, false) == Ok(Some(last)) && dom.assigned_nodes(first).ok().unwrap().len() == 0);
+}
+
+#[test]
+#[partial]
+fn many_slots_are_signaled_and_released_in_a_time_that_grows_with_them() {
+    let mut dom = Dom::with_limit(300_000);
+    let d = dom.create_html_document(None).ok().unwrap();
+    let mut slots: Vec<NodeId> = Vec::new();
+    let mut hosts: Vec<NodeId> = Vec::new();
+    for _ in 0..50_000 {
+        let host = element(&mut dom, d, b"div");
+        let root = dom.attach_shadow(host, OPEN).ok().unwrap();
+        slots.push(slot(&mut dom, root, b""));
+        child(&mut dom, host, b"");
+        hosts.push(host);
+    }
+    assert!(dom.take_signaled_slots() == slots);
+    for &slot in &slots {
+        child(&mut dom, slot, b"");
+        dom.set_attribute(slot, &s(b"name"), s(b"n")).ok().unwrap();
+    }
+    for host in hosts {
+        assert!(dom.release_tree(host) == Ok(true));
+    }
+    // None of them is there to hear of it.
+    assert!(dom.take_signaled_slots().len() == 0);
 }
 
 #[test]
@@ -2683,6 +2715,37 @@ fn section_2_9_an_event_crosses_shadow_roots_as_its_listeners_may_see() {
     let (l, p) = (Target::Node(light), Target::Node(place));
     assert!(way(&mut dom, &mut event, light, &[light, place, root, host]) == [(l, Some(l), None, 6), (p, Some(l), None, 8), (Target::Node(root), Some(l), None, 8), (h, Some(l), None, 6)]);
     assert!(event.target == Some(l));
+}
+
+#[test]
+#[partial]
+fn section_2_9_a_stopped_event_has_the_targets_that_the_outermost_may_see() {
+    let mut dom = Dom::new();
+    let (d, host, root) = hosted(&mut dom, CLOSED);
+    let b = body(&dom, d);
+    let inner = child(&mut dom, root, b"");
+    let (_, other, hidden) = hosted(&mut dom, CLOSED);
+    dom.append_child(other, b).ok().unwrap();
+    let related = child(&mut dom, hidden, b"");
+    for bubbles in [true, false] {
+        // Stopped by the first listener, within the tree; and before the dispatch, so that there is none.
+        for before in [false, true] {
+            let mut event = Event::new(s(b"e"), bubbles, false, true, 0.0);
+            event.related_target = Some(Target::Node(related));
+            event.stop_propagation = before;
+            dom.add_event_listener(Target::Node(inner), s(b"e"), 1, false, None, false, None).ok().unwrap();
+            dom.add_event_listener(Target::Node(host), s(b"e"), 2, false, None, false, None).ok().unwrap();
+            let mut dispatch = Dispatch::start(&dom, &mut event, Target::Node(inner), None, None).ok().unwrap();
+            if !before {
+                assert!(dispatch.next(&mut dom, &mut event).map(|listener| listener.callback) == Some(1) && event.target == Some(Target::Node(inner)));
+                event.stop_propagation = true;
+            }
+            assert!(dispatch.next(&mut dom, &mut event).is_none());
+            assert!(event.target == Some(Target::Node(host)) && event.related_target == Some(Target::Node(other)) && event.current_target.is_none());
+            dom.remove_all_event_listeners(Target::Node(inner));
+            dom.remove_all_event_listeners(Target::Node(host));
+        }
+    }
 }
 
 #[test]

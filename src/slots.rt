@@ -33,12 +33,14 @@ pub(crate) struct Slots {
     /// The nodes that `assign_slot` gave each slot, and the slot of each.
     given: HashMap<NodeId, Vec<NodeId>>,
     given_to: HashMap<NodeId, NodeId>,
+    /// The slots that are signaled, in order, and those of them that are still there.
     signaled: Vec<NodeId>,
+    waiting: HashSet<NodeId>,
 }
 
 impl Slots {
     pub(crate) fn new() -> Slots {
-        Slots { any: false, assigned: HashMap::new(), slot_of: HashMap::new(), given: HashMap::new(), given_to: HashMap::new(), signaled: Vec::new() }
+        Slots { any: false, assigned: HashMap::new(), slot_of: HashMap::new(), given: HashMap::new(), given_to: HashMap::new(), signaled: Vec::new(), waiting: HashSet::new() }
     }
 
     /// Forgets a node that is released.
@@ -48,7 +50,7 @@ impl Slots {
             self.slot_of.remove(&node);
             self.given.remove(&node);
             self.given_to.remove(&node);
-            self.signaled.retain(|&slot| slot != node);
+            self.waiting.remove(&node);
         }
     }
 }
@@ -216,7 +218,7 @@ impl Dom {
 
     /// "Signal a slot change".
     fn signal(&mut self, slot: NodeId) {
-        if !self.slots.signaled.contains(&slot) {
+        if self.slots.waiting.insert(slot) {
             self.slots.signaled.push(slot);
         }
         self.observers.ask_for_microtask();
@@ -227,6 +229,8 @@ impl Dom {
     pub fn take_signaled_slots(&mut self) -> Vec<NodeId> {
         let mut taken: Vec<NodeId> = Vec::new();
         core::mem::swap(&mut taken, &mut self.slots.signaled);
+        let waiting = &mut self.slots.waiting;
+        taken.retain(|slot| waiting.remove(slot));
         taken
     }
 
@@ -401,6 +405,7 @@ impl Dom {
                 self.signal(parent);
             }
             if self.has_slot(nodes)? {
+                self.find_slots(root)?;
                 // Those that went out have nothing any more.
                 for &tree in nodes {
                     for node in self.subtree(tree)? {
@@ -409,7 +414,6 @@ impl Dom {
                         }
                     }
                 }
-                self.find_slots(root)?;
             }
         }
         Ok(())
