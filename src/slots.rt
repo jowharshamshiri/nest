@@ -63,11 +63,11 @@ impl Dom {
         self.slots.any
     }
 
-    /// "Attach a shadow root" to `host`: `attachShadow`. NotSupported if the element may have none, by its name, or has one. One that is
+    /// "Attach a shadow root" to `host`: `attachShadow`. NotSupported if the element may have none, by its name or `refuse_shadow`, or has one. One that is
     /// declarative and of the same mode is given instead, emptied, and is declarative no more.
     pub fn attach_shadow(&mut self, host: NodeId, init: ShadowInit) -> Result<NodeId, Exception> {
         let element = self.element(host)?;
-        if !element.namespace.is_html() || !(name::is_valid_custom_element_name(&element.local) || HOSTS.iter().any(|known| name::is(&element.local, known))) {
+        if element.refuses_shadow || !element.namespace.is_html() || !(name::is_valid_custom_element_name(&element.local) || HOSTS.iter().any(|known| name::is(&element.local, known))) {
             return Err(Exception::NotSupported);
         }
         if let Some(root) = element.shadow_root {

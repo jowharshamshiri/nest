@@ -103,6 +103,9 @@ mutant valid-second-doctype section_4_2_3_what_a_document_may_hold mutate.rt 'if
 mutant valid-excluded section_4_2_3_what_a_document_may_hold mutate.rt 'if !listed(exclude, c) && self.node(c)?.is_element() {' 'if self.node(c)?.is_element() {'
 mutant valid-fragment-text section_4_2_3_what_a_document_may_hold mutate.rt '                if cn.is_text() {' '                if false {'
 mutant insert-kinds insert_takes_only_what_a_parent_can_hold mutate.rt '|| !(n.is_fragment() || n.is_doctype()' '|| !(n.is_attr() || n.is_document() || n.is_fragment() || n.is_doctype()'
+mutant insert-shadow-root section_4_2_3_inserting_a_shadow_root_inserts_its_children node.rt 'Kind::Fragment { .. } | Kind::ShadowRoot(_) => true,' 'Kind::Fragment { .. } => true,'
+mutant shadow-refused section_4_8_a_shadow_root_is_attached_once_to_elements_that_may_have_one slots.rt 'if element.refuses_shadow || ' 'if '
+mutant replace-shadow-root section_4_2_3_inserting_a_shadow_root_inserts_its_children mutate.rt '        if !self.node(node)?.is_fragment() {' '        if true {'
 mutant insert-cycle insert_never_makes_a_cycle mutate.rt '            || self.is_host_including_inclusive_ancestor(node, parent)?
 ' ''
 mutant insert-itself an_insert_before_a_stranger_changes_nothing mutate.rt '            if c == node {' '            if false {'

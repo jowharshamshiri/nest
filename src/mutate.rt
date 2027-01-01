@@ -151,7 +151,7 @@ impl Dom {
         -> Result<(), Exception>
     {
         let p = self.node(parent)?;
-        if !(p.is_document() || p.is_fragment() || p.is_shadow_root() || p.is_element()) {
+        if !(p.is_document() || p.is_fragment() || p.is_element()) {
             return Err(Exception::HierarchyRequest);
         }
         if self.is_host_including_inclusive_ancestor(node, parent)? {
@@ -271,7 +271,7 @@ impl Dom {
     fn check_kinds(&self, node: NodeId, parent: NodeId) -> Result<(), Exception> {
         let p = self.node(parent)?;
         let n = self.node(node)?;
-        if !(p.is_document() || p.is_fragment() || p.is_shadow_root() || p.is_element())
+        if !(p.is_document() || p.is_fragment() || p.is_element())
             || !(n.is_fragment() || n.is_doctype() || n.is_element() || n.is_character_data())
             || self.is_host_including_inclusive_ancestor(node, parent)?
         {
@@ -493,7 +493,10 @@ impl Dom {
         let previous = self.previous_sibling(child)?;
         let document = self.node(parent)?.document;
         let parent_document = if self.node(parent)?.is_document() { parent } else { document };
-        self.adopt(node, parent_document)?;
+        // A fragment stays where it is, and what is in it is adopted as it is inserted.
+        if !self.node(node)?.is_fragment() {
+            self.adopt(node, parent_document)?;
+        }
         let mut removed: Vec<NodeId> = Vec::new();
         if self.node(child)?.parent.is_some() {
             removed.push(child);
@@ -547,7 +550,7 @@ impl Dom {
     /// (the ParentNode mixin): no other node takes one.
     fn move_valid(&mut self, node: NodeId, parent: NodeId, child: Option<NodeId>) -> Result<(), Exception> {
         let p = self.node(parent)?;
-        if !(p.is_document() || p.is_fragment() || p.is_shadow_root() || p.is_element()) {
+        if !(p.is_document() || p.is_fragment() || p.is_element()) {
             return Err(Exception::HierarchyRequest);
         }
         if self.shadow_including_root(parent)? != self.shadow_including_root(node)? {

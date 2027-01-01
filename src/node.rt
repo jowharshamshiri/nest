@@ -161,6 +161,9 @@ pub struct Element {
     /// Whether its custom element state (DOM Standard §4.9) is "custom": the host says so once a constructor made or upgraded it (`set_custom`). A
     /// clone is not.
     pub is_custom: bool,
+    /// Whether `attach_shadow` refuses it though its name allows a shadow root: the host says so where its custom element definition disables that
+    /// (`refuse_shadow`). A clone is not refused.
+    pub refuses_shadow: bool,
     /// For a `script` element, its flags (HTML Standard §4.12.1.1 "Processing model"). A clone keeps "already started".
     pub script: ScriptState,
     /// [[CryptographicNonce]], None while neither the `nonce` attribute nor the host has set it (HTML Standard §2.5.6 "Nonce attributes"). A clone
@@ -356,10 +359,10 @@ impl Node {
         }
     }
 
-    /// Whether it is a fragment that is no shadow root: such a one can be inserted.
+    /// DocumentFragment: a shadow root is one too. Inserting it inserts its children.
     pub fn is_fragment(&self) -> bool {
         match &self.kind {
-            Kind::Fragment { .. } => true,
+            Kind::Fragment { .. } | Kind::ShadowRoot(_) => true,
             _ => false,
         }
     }
@@ -593,6 +596,7 @@ impl Dom {
             shadow_root: None,
             is: None,
             is_custom: false,
+            refuses_shadow: false,
             script: ScriptState::new(),
             nonce: None,
             duplicate_attribute: false,

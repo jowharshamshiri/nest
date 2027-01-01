@@ -2413,6 +2413,14 @@ fn section_4_8_a_shadow_root_is_attached_once_to_elements_that_may_have_one() {
     assert!(dom.attach_shadow(declared, CLOSED) == Ok(own) && children(&dom, own).len() == 0);
     assert!(dom.attach_shadow(declared, CLOSED) == Err(Exception::NotSupported));
     assert!(dom.attach_shadow(d, OPEN) == Err(Exception::InvalidState) && dom.shadow_data(host).err() == Some(Exception::InvalidState));
+    // One whose definition disables shadow roots has none, and its clone is told again.
+    let mut dom = Dom::new();
+    let d = dom.create_document(true, b"text/html").ok().unwrap();
+    let custom = dom.create_element(d, Namespace::Html, None, s(b"x-a")).ok().unwrap();
+    dom.refuse_shadow(custom).ok().unwrap();
+    assert!(dom.attach_shadow(custom, OPEN) == Err(Exception::NotSupported) && dom.shadow_root(custom) == Ok(None));
+    let copy = dom.clone_node(custom, None, true).ok().unwrap();
+    assert!(dom.attach_shadow(copy, OPEN).is_ok());
 }
 
 #[test]
@@ -2431,9 +2439,33 @@ fn section_4_2_2_a_shadow_tree_is_a_tree_of_its_own() {
     assert!(dom.is_shadow_including_inclusive_ancestor(b, inner) == Ok(true) && dom.is_shadow_including_inclusive_ancestor(inner, host) == Ok(false));
     assert!(dom.containing_shadow_root(inner) == Ok(Some(root)) && dom.containing_shadow_root(light) == Ok(None));
     // What would put a host within itself, and a shadow root itself, goes nowhere.
-    assert!(dom.append_child(host, inner) == Err(Exception::HierarchyRequest) && dom.append_child(root, b) == Err(Exception::HierarchyRequest));
-    assert!(dom.insert(root, b, None, false) == Err(Exception::HierarchyRequest) && dom.adopt_node(root, d) == Err(Exception::HierarchyRequest));
+    assert!(dom.append_child(host, inner) == Err(Exception::HierarchyRequest));
+    assert!(dom.append_child(root, inner) == Err(Exception::HierarchyRequest) && dom.adopt_node(root, d) == Err(Exception::HierarchyRequest));
     assert!(dom.append_child(d, root) == Err(Exception::HierarchyRequest));
+}
+
+/// A shadow root is a DocumentFragment: inserting it leaves it where it is, and empty.
+#[test]
+#[partial]
+fn section_4_2_3_inserting_a_shadow_root_inserts_its_children() {
+    let mut dom = Dom::new();
+    let (d, host, root) = hosted(&mut dom, OPEN);
+    let b = body(&dom, d);
+    let (one, two, three) = (child(&mut dom, root, b""), child(&mut dom, root, b""), child(&mut dom, b, b""));
+    assert!(dom.append_child(root, b) == Ok(root) && dom.children(b).ok().unwrap().as_slice() == [host, three, one, two]);
+    assert!(dom.children(root).ok().unwrap().len() == 0 && dom.shadow_root(host) == Ok(Some(root)) && dom.parent(root) == Ok(None) && dom.containing_shadow_root(one) == Ok(None));
+    // Before another, in place of one, and by a parser.
+    assert!(dom.append_child(one, root).is_ok() && dom.pre_insert(root, b, Some(three)).is_ok() && dom.children(b).ok().unwrap().as_slice() == [host, one, three, two]);
+    assert!(dom.append_child(one, root).is_ok() && dom.replace(three, root, b).is_ok() && dom.children(b).ok().unwrap().as_slice() == [host, one, two]);
+    assert!(dom.append_child(one, root).is_ok() && dom.insert(root, b, None, false).is_ok() && dom.children(b).ok().unwrap().as_slice() == [host, two, one]);
+    // Its host goes nowhere that is within it.
+    assert!(dom.append_child(one, root).is_ok() && dom.append_child(root, one) == Err(Exception::HierarchyRequest));
+    // What goes to another document is of that, and the root stays one of its host's.
+    let other = dom.create_document(true, b"text/html").ok().unwrap();
+    let place = dom.create_element(other, Namespace::Html, None, s(b"div")).ok().unwrap();
+    assert!(dom.append_child(root, place).is_ok() && dom.node_document(one) == Ok(other) && dom.node_document(root) == Ok(d));
+    dom.set_text_content(root, &s(b"text")).ok().unwrap();
+    assert!(dom.children(root).ok().unwrap().len() == 1);
 }
 
 #[test]

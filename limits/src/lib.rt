@@ -319,6 +319,7 @@ pub fn shadows(dom: &mut Dom, page: NodeId) -> Result<usize, Exception> {
     dom.assign_slot(slot, &[child])?;
     dom.set_is(host, Some(name::ascii(b"x-other")))?;
     dom.set_custom(host, dom.shadow_data(root)?.declarative)?;
+    dom.refuse_shadow(host)?;
     dom.set_prefix(host, None)?;
     let mut size = dom.take_signaled_slots().len().saturating_add(dom.assigned_nodes(slot)?.len());
     size = size.saturating_add(dom.flattened_nodes(slot)?.len()).saturating_add(dom.flat_children(host)?.len());

@@ -677,6 +677,12 @@ impl Dom {
         Ok(())
     }
 
+    /// Says that an element is to have no shadow root (`Element::refuses_shadow`).
+    pub fn refuse_shadow(&mut self, element: NodeId) -> Result<(), Exception> {
+        self.element_mut(element)?.refuses_shadow = true;
+        Ok(())
+    }
+
     /// Sets the prefix of an element, as "create an element" does once a custom element's constructor made it.
     pub fn set_prefix(&mut self, element: NodeId, prefix: Option<DomString>) -> Result<(), Exception> {
         self.element_mut(element)?.prefix = prefix;
