@@ -161,6 +161,9 @@ pub struct Element {
     /// Whether its custom element state (DOM Standard §4.9) is "custom": the host says so once a constructor made or upgraded it (`set_custom`). A
     /// clone is not.
     pub is_custom: bool,
+    /// Whether it is a form-associated custom element (HTML Standard §4.13.3): the host says so by its custom element definition
+    /// (`set_form_associated`). A clone is not.
+    pub is_form_associated: bool,
     /// Whether `attach_shadow` refuses it though its name allows a shadow root: the host says so where its custom element definition disables that
     /// (`refuse_shadow`). A clone is not refused.
     pub refuses_shadow: bool,
@@ -596,6 +599,7 @@ impl Dom {
             shadow_root: None,
             is: None,
             is_custom: false,
+            is_form_associated: false,
             refuses_shadow: false,
             script: ScriptState::new(),
             nonce: None,

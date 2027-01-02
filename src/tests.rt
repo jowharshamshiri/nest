@@ -2425,6 +2425,25 @@ fn section_4_8_a_shadow_root_is_attached_once_to_elements_that_may_have_one() {
 
 #[test]
 #[partial]
+fn what_the_host_says_of_a_custom_element_is_not_its_clones() {
+    let mut dom = Dom::new();
+    let d = dom.create_document(true, b"text/html").ok().unwrap();
+    let other = dom.create_document(true, b"text/html").ok().unwrap();
+    let custom = dom.create_element(d, Namespace::Html, None, s(b"x-a")).ok().unwrap();
+    assert!(dom.element(custom).map_or(false, |e| !e.is_custom && !e.is_form_associated));
+    dom.set_custom(custom, true).ok().unwrap();
+    dom.set_form_associated(custom, true).ok().unwrap();
+    let copy = dom.clone_node(custom, None, true).ok().unwrap();
+    assert!(dom.element(copy).map_or(false, |e| !e.is_custom && !e.is_form_associated));
+    // It is the element's own, wherever that goes.
+    assert!(dom.adopt_node(custom, other).is_ok());
+    assert!(dom.element(custom).map_or(false, |e| e.is_custom && e.is_form_associated));
+    dom.set_form_associated(custom, false).ok().unwrap();
+    assert!(dom.element(custom).map_or(false, |e| e.is_custom && !e.is_form_associated) && dom.set_form_associated(d, true).is_err());
+}
+
+#[test]
+#[partial]
 fn section_4_2_2_a_shadow_tree_is_a_tree_of_its_own() {
     let mut dom = Dom::new();
     let (d, host, root) = hosted(&mut dom, OPEN);

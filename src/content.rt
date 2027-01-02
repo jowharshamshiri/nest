@@ -677,6 +677,12 @@ impl Dom {
         Ok(())
     }
 
+    /// Says whether an element is a form-associated custom one (`Element::is_form_associated`).
+    pub fn set_form_associated(&mut self, element: NodeId, is_form_associated: bool) -> Result<(), Exception> {
+        self.element_mut(element)?.is_form_associated = is_form_associated;
+        Ok(())
+    }
+
     /// Says that an element is to have no shadow root (`Element::refuses_shadow`).
     pub fn refuse_shadow(&mut self, element: NodeId) -> Result<(), Exception> {
         self.element_mut(element)?.refuses_shadow = true;

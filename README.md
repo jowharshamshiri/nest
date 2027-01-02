@@ -94,7 +94,7 @@ URL is then not read again. One that nothing uses any more goes when as much has
 through hosts says so in its name, as `shadow_including_root` does; `is_connected`, the effects of a change, an event's path, adopting and releasing go through them too. `flat_parent`
 and `flat_children` walk the tree that a page is shown by, with each slot's nodes in the slot. A store that never had a shadow root spends no time on slots.
 
-**Custom elements are yours to define.** nest keeps of an element its `is` value (`set_is`) and whether its state is "custom" (`set_custom`), from which `is_defined` answers `:defined`. An element whose definition disables shadow roots is told by `refuse_shadow`, and `attach_shadow` gives it none then, whoever asks.
+**Custom elements are yours to define.** nest keeps of an element its `is` value (`set_is`) and whether its state is "custom" (`set_custom`), from which `is_defined` answers `:defined`; and whether it is a form-associated one (`set_form_associated`). An element whose definition disables shadow roots is told by `refuse_shadow`, and `attach_shadow` gives it none then, whoever asks.
 It has no registry, and calls no constructor.
 
 **HTML's own state.** A few facts about an element have to be right as soon as a change is done, so nest keeps them:
@@ -362,6 +362,7 @@ impl Dom {
     pub fn set_form_owner(&mut self, element: NodeId, form: Option<NodeId>) -> Result<(), Exception>;
     pub fn set_is(&mut self, element: NodeId, is: Option<DomString>) -> Result<(), Exception>;
     pub fn set_custom(&mut self, element: NodeId, is_custom: bool) -> Result<(), Exception>;
+    pub fn set_form_associated(&mut self, element: NodeId, is_form_associated: bool) -> Result<(), Exception>;
     pub fn refuse_shadow(&mut self, element: NodeId) -> Result<(), Exception>;
     pub fn set_prefix(&mut self, element: NodeId, prefix: Option<DomString>) -> Result<(), Exception>;
 }
